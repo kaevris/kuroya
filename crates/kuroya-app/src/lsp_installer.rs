@@ -218,6 +218,7 @@ pub(crate) async fn download_and_install_lsp_bundle(
     let client = reqwest::Client::builder()
         .user_agent(LSP_DOWNLOAD_USER_AGENT)
         .connect_timeout(LSP_DOWNLOAD_CONNECT_TIMEOUT)
+        .read_timeout(crate::update_checker::DOWNLOAD_STALL_TIMEOUT)
         .build()
         .map_err(|error| LspInstallFailure::Download {
             detail: format!("could not create download client: {error}"),
@@ -418,6 +419,17 @@ async fn stream_lsp_download_chunks(
             .map_err(|error| LspInstallFailure::Download {
                 detail: format!("could not create {}: {error}", part_path.display()),
             })?;
+    let result = write_lsp_download_chunks(chunks, part_path, &mut file, bytes_downloaded).await;
+    crate::update_checker::close_download_file(file).await;
+    result
+}
+
+async fn write_lsp_download_chunks(
+    chunks: &mut tokio::sync::mpsc::Receiver<anyhow::Result<Vec<u8>>>,
+    part_path: &Path,
+    file: &mut tokio::fs::File,
+    bytes_downloaded: &AtomicU64,
+) -> Result<(), LspInstallFailure> {
     let mut total_bytes = 0u64;
     while let Some(chunk) = chunks.recv().await {
         let chunk = chunk.map_err(|error| LspInstallFailure::Download {

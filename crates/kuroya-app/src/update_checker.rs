@@ -27,6 +27,8 @@ const UPDATE_USER_AGENT: &str = concat!("Kuroya/", env!("CARGO_PKG_VERSION"));
 const UPDATE_DOWNLOAD_DIR: &str = "kuroya-updates";
 const UPDATE_PART_FILE_SUFFIX: &str = ".part";
 const UPDATE_DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a download may go without receiving anything before it fails.
+pub(crate) const DOWNLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(60);
 const UPDATE_DOWNLOAD_PROGRESS_INTERVAL: Duration = Duration::from_millis(500);
 const UPDATE_DOWNLOAD_CHUNK_CHANNEL_DEPTH: usize = 16;
 pub(crate) const UPDATE_DOWNLOAD_MAX_AGE: Duration = Duration::from_secs(14 * 24 * 60 * 60);
@@ -764,6 +766,7 @@ async fn download_release_asset(
     let client = reqwest::Client::builder()
         .user_agent(UPDATE_USER_AGENT)
         .connect_timeout(UPDATE_DOWNLOAD_CONNECT_TIMEOUT)
+        .read_timeout(DOWNLOAD_STALL_TIMEOUT)
         .build()
         .context("could not create update download client")?;
     let expected_checksum = fetch_installer_checksum(&client, sidecar_url, &asset.name).await?;
@@ -846,6 +849,23 @@ async fn stream_download_chunks(
     let mut file = tokio::fs::File::create(part_path)
         .await
         .with_context(|| format!("could not create {}", part_path.display()))?;
+    let result = write_download_chunks(chunks, part_path, &mut file, bytes_downloaded).await;
+    close_download_file(file).await;
+    result
+}
+
+/// Closes `file` before returning. Dropping a tokio file closes it later, on
+/// another thread, and Windows cannot rename or delete a file that is open.
+pub(crate) async fn close_download_file(file: tokio::fs::File) {
+    drop(file.into_std().await);
+}
+
+async fn write_download_chunks(
+    chunks: &mut tokio::sync::mpsc::Receiver<anyhow::Result<Vec<u8>>>,
+    part_path: &Path,
+    file: &mut tokio::fs::File,
+    bytes_downloaded: &AtomicU64,
+) -> anyhow::Result<u64> {
     let mut total_bytes = 0u64;
     while let Some(chunk) = chunks.recv().await {
         let chunk = chunk.with_context(|| format!("could not stream {}", part_path.display()))?;
