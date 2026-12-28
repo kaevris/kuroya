@@ -1458,3 +1458,155 @@ fn discard_worktree_hunk_preserves_remainder_eof_newline_state() {
 
     fs::remove_dir_all(root).unwrap();
 }
+
+fn init_line_ending_repo(name: &str, auto_crlf: bool, attributes: Option<&str>) -> PathBuf {
+    let root = canonical_test_temp_dir().join(format!(
+        "kuroya-{name}-{}-{}",
+        std::process::id(),
+        unique_suffix()
+    ));
+    fs::create_dir_all(&root).unwrap();
+    let repo = Repository::init(&root).unwrap();
+    let mut config = repo.config().unwrap();
+    config.set_bool("core.autocrlf", auto_crlf).unwrap();
+    config.set_str("core.safecrlf", "false").unwrap();
+    if let Some(attributes) = attributes {
+        fs::write(root.join(".gitattributes"), attributes).unwrap();
+    }
+    root
+}
+
+const CONVERTED_BASE: &str = "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\n";
+
+fn assert_hunks_follow_converted_line_endings(root: &Path) {
+    let repo = Repository::open(root).unwrap();
+    let path = root.join("tracked.txt");
+    fs::write(&path, CONVERTED_BASE.replace('\n', "\r\n")).unwrap();
+    commit_all(&repo, "initial");
+    assert_eq!(
+        file_text_at_index(root, &path).unwrap().unwrap(),
+        CONVERTED_BASE
+    );
+    let current = CONVERTED_BASE
+        .replace("two", "changed\nadded")
+        .replace("eight", "changed again")
+        .replace('\n', "\r\n");
+    fs::write(&path, &current).unwrap();
+
+    let hunks = worktree_diff_hunks(root, &path, &current).unwrap();
+    assert_eq!(hunks.len(), 2);
+    let updated = discard_worktree_hunk(root, &path, &current, 1, hunks[1].fingerprint).unwrap();
+    let expected = CONVERTED_BASE
+        .replace("two", "changed\nadded")
+        .replace('\n', "\r\n");
+    assert_eq!(updated, expected);
+    assert_eq!(fs::read(&path).unwrap(), expected.as_bytes());
+
+    fs::write(&path, &current).unwrap();
+    stage_worktree_hunk(root, &path, &current, 0, hunks[0].fingerprint).unwrap();
+    assert_eq!(
+        file_text_at_index(root, &path).unwrap().unwrap(),
+        CONVERTED_BASE.replace("two", "changed\nadded")
+    );
+    assert_eq!(fs::read(&path).unwrap(), current.as_bytes());
+
+    let staged = staged_diff_hunks(root, &path).unwrap();
+    assert_eq!(staged.len(), 1);
+    unstage_staged_hunk(root, &path, 0, staged[0].fingerprint).unwrap();
+    assert_eq!(
+        file_text_at_index(root, &path).unwrap().unwrap(),
+        CONVERTED_BASE
+    );
+
+    let deleted = worktree_diff_hunks(root, &path, "").unwrap();
+    fs::write(&path, "").unwrap();
+    let restored = discard_worktree_hunk(root, &path, "", 0, deleted[0].fingerprint).unwrap();
+    assert_eq!(restored, CONVERTED_BASE.replace('\n', "\r\n"));
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn hunk_operations_convert_line_endings_with_autocrlf() {
+    let root = init_line_ending_repo("hunk-autocrlf", true, None);
+    assert_hunks_follow_converted_line_endings(&root);
+}
+
+#[test]
+fn hunk_operations_convert_line_endings_with_eol_attribute() {
+    let root = init_line_ending_repo("hunk-eol-crlf", false, Some("* text eol=crlf\n"));
+    assert_hunks_follow_converted_line_endings(&root);
+}
+
+#[test]
+fn hunk_operations_keep_bom_and_missing_final_newline_with_autocrlf() {
+    let root = init_line_ending_repo("hunk-autocrlf-bom", true, None);
+    let repo = Repository::open(&root).unwrap();
+    let path = root.join("tracked.txt");
+    fs::write(&path, "\u{feff}one\r\ntwo").unwrap();
+    commit_all(&repo, "initial");
+
+    let current = "\u{feff}one\r\ntwo\r\nthree";
+    fs::write(&path, current).unwrap();
+    let hunks = worktree_diff_hunks(&root, &path, current).unwrap();
+    let updated = discard_worktree_hunk(&root, &path, current, 0, hunks[0].fingerprint).unwrap();
+    assert_eq!(updated, "\u{feff}one\r\ntwo");
+
+    stage_worktree_hunk(&root, &path, current, 0, hunks[0].fingerprint).unwrap();
+    assert_eq!(
+        file_text_at_index(&root, &path).unwrap().unwrap(),
+        "\u{feff}one\ntwo\nthree"
+    );
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn hunk_operations_leave_line_endings_of_unchanged_lines_alone() {
+    let root = init_line_ending_repo("hunk-mixed-context", false, None);
+    let repo = Repository::open(&root).unwrap();
+    let path = root.join("tracked.txt");
+    let base = "one\ntwo\r\nthree\nfour\r\n";
+    fs::write(&path, base).unwrap();
+    commit_all(&repo, "initial");
+
+    let current = "one\r\ntwo\r\nTHREE\nfour\n";
+    fs::write(&path, current).unwrap();
+    let hunks = worktree_diff_hunks(&root, &path, current).unwrap();
+    let updated = discard_worktree_hunk(&root, &path, current, 0, hunks[0].fingerprint).unwrap();
+    assert_eq!(updated, "one\r\ntwo\r\nthree\nfour\n");
+
+    stage_worktree_hunk(&root, &path, current, 0, hunks[0].fingerprint).unwrap();
+    assert_eq!(
+        file_text_at_index(&root, &path).unwrap().unwrap(),
+        "one\ntwo\r\nTHREE\nfour\r\n"
+    );
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn hunk_operations_reject_files_with_an_external_filter() {
+    let root = init_line_ending_repo("hunk-filter", false, Some("*.bin filter=demo\n"));
+    let repo = Repository::open(&root).unwrap();
+    let path = root.join("tracked.bin");
+    fs::write(&path, "pointer\n").unwrap();
+    commit_all(&repo, "initial");
+    repo.config()
+        .unwrap()
+        .set_str("filter.demo.clean", "demo-clean")
+        .unwrap();
+
+    let current = "content\n";
+    fs::write(&path, current).unwrap();
+    let hunk = worktree_diff_hunks(&root, &path, current).unwrap()[0].fingerprint;
+    assert!(stage_worktree_hunk(&root, &path, current, 0, hunk).is_err());
+    assert!(discard_worktree_hunk(&root, &path, current, 0, hunk).is_err());
+    assert_eq!(
+        file_text_at_index(&root, &path).unwrap().unwrap(),
+        "pointer\n"
+    );
+    assert_eq!(fs::read(&path).unwrap(), current.as_bytes());
+
+    fs::remove_dir_all(root).unwrap();
+}
