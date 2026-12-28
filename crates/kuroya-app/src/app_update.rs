@@ -219,6 +219,8 @@ impl KuroyaApp {
         self.flush_in_flight_session_save_for_shutdown();
         self.flush_queued_session_saves_for_shutdown();
         self.terminal.close_all_sessions_for_shutdown();
+        #[cfg(unix)]
+        crate::terminal_process::wait_for_stopped_processes_on_quit();
     }
 
     fn abort_session_save_in_flight_for_shutdown(&mut self) {
