@@ -3,6 +3,7 @@ use crate::{
     app_state::PendingFormatOnSave,
     file_history::{LOCAL_HISTORY_MAX_BYTES, snapshot_file_before_save_async},
     file_io::write_text_snapshot_atomic_async,
+    fs_watcher::note_app_write,
     large_file_mode::buffer_uses_large_file_mode,
     path_display::display_path_label_cow,
     save_lifecycle::{
@@ -333,7 +334,10 @@ impl KuroyaApp {
             }
             let result = write_text_snapshot_atomic_async(&path, text).await;
             match result {
-                Ok(()) => {
+                Ok(written_path) => {
+                    if written_path != path {
+                        note_app_write(&written_path);
+                    }
                     let _ = crate::ui_event_channel::send_critical_ui_event(
                         &tx,
                         UiEvent::FileSaved {

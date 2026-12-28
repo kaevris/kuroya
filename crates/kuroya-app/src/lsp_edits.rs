@@ -25,7 +25,7 @@ pub(crate) fn buffer_text_edits_from_lsp(
             let range = lsp_text_edit_to_buffer_range(buffer, edit)?;
             return Some(vec![BufferTextEdit {
                 range,
-                inserted: edit.new_text.clone(),
+                inserted: buffer.with_buffer_line_endings(&edit.new_text).into_owned(),
             }]);
         }
         _ => {}
@@ -35,7 +35,7 @@ pub(crate) fn buffer_text_edits_from_lsp(
     for edit in edits {
         buffer_edits.push(BufferTextEdit {
             range: lsp_text_edit_to_buffer_range(buffer, edit)?,
-            inserted: edit.new_text.clone(),
+            inserted: buffer.with_buffer_line_endings(&edit.new_text).into_owned(),
         });
     }
     if !sort_buffer_edits_by_range_and_reject_overlaps(&mut buffer_edits) {
@@ -145,5 +145,25 @@ mod tests {
         ];
 
         assert!(buffer_text_edits_from_lsp(&buffer, &overlapping).is_none());
+    }
+
+    #[test]
+    fn lsp_edits_use_the_line_endings_of_the_file() {
+        let edit = LspTextEdit {
+            path: "src/lib.rs".into(),
+            start_line: 1,
+            start_column: 1,
+            end_line: 1,
+            end_column: 1,
+            new_text: "use a;\nuse b;\n".to_owned(),
+        };
+        let edited = super::apply_lsp_edits_to_text(
+            "src/lib.rs".as_ref(),
+            "fn a() {}\r\nfn b() {}\r\n".to_owned(),
+            &[edit],
+        )
+        .unwrap();
+
+        assert_eq!(edited, "use a;\r\nuse b;\r\nfn a() {}\r\nfn b() {}\r\n");
     }
 }

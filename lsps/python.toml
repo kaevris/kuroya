@@ -8,4 +8,5 @@ reason = "requires Node.js and npm"
 
 [verify]
 command = "pyright-langserver"
-args = ["--version"]
+args = ["--stdio"]
+handshake = true

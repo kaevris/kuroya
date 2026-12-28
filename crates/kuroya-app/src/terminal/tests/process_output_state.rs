@@ -288,9 +288,9 @@ fn terminal_drain_output_caps_total_events_across_sessions() {
         size,
     );
 
-    for index in 0..pane.sessions.len() {
+    for session in &pane.sessions {
         for _ in 0..(TERMINAL_DRAIN_EVENT_BUDGET + 1) {
-            pane.sessions[index]
+            session
                 .tx_output
                 .send(TerminalEvent::Output(b"x".to_vec()))
                 .unwrap();
@@ -314,9 +314,9 @@ fn terminal_drain_output_caps_total_bytes_across_sessions() {
     );
     let chunk = vec![b'x'; TERMINAL_DRAIN_BYTE_BUDGET / 2];
 
-    for index in 0..pane.sessions.len() {
+    for session in &pane.sessions {
         for _ in 0..3 {
-            pane.sessions[index]
+            session
                 .tx_output
                 .send(TerminalEvent::Output(chunk.clone()))
                 .unwrap();

@@ -250,17 +250,13 @@ fn components_match_lexically(left: Component<'_>, right: Component<'_>) -> bool
 }
 
 pub(crate) fn path_starts_with_lexically(path: &Path, root: &Path) -> bool {
-    if path.starts_with(root) {
-        return true;
-    }
-
     #[cfg(windows)]
     {
-        path_starts_with_windows_case(path, root)
+        path.starts_with(root) || path_starts_with_windows_case(path, root)
     }
     #[cfg(not(windows))]
     {
-        false
+        path.starts_with(root)
     }
 }
 

@@ -43,31 +43,40 @@ pub(crate) fn completion_buffer_edit_plan(
         return None;
     }
     let mut edits = completion_lsp_buffer_edits(buffer, &item.additional_text_edits)?;
-    let primary_edit = if let Some(edit) = completion_text_edit_for_insert_mode(item, insert_mode) {
-        if !completion_lsp_text_edit_is_bounded(edit) {
-            return None;
-        }
-        let primary_edit = completion_lsp_buffer_edits(buffer, std::slice::from_ref(edit))?
-            .into_iter()
-            .next()?;
-        edits.push(primary_edit.clone());
-        primary_edit
-    } else {
-        if item.insert_text.len() > MAX_COMPLETION_TEXT_EDIT_NEW_TEXT_BYTES {
-            return None;
-        }
-        let range = completion_insert_text_range(buffer, insert_mode)?;
-        let edit = BufferTextEdit {
-            range,
-            inserted: item.insert_text.clone(),
+    let (primary_edit, new_text) =
+        if let Some(edit) = completion_text_edit_for_insert_mode(item, insert_mode) {
+            if !completion_lsp_text_edit_is_bounded(edit) {
+                return None;
+            }
+            let primary_edit = completion_lsp_buffer_edits(buffer, std::slice::from_ref(edit))?
+                .into_iter()
+                .next()?;
+            edits.push(primary_edit.clone());
+            (primary_edit, &edit.new_text)
+        } else {
+            if item.insert_text.len() > MAX_COMPLETION_TEXT_EDIT_NEW_TEXT_BYTES {
+                return None;
+            }
+            let range = completion_insert_text_range(buffer, insert_mode)?;
+            let edit = BufferTextEdit {
+                range,
+                inserted: buffer
+                    .with_buffer_line_endings(&item.insert_text)
+                    .into_owned(),
+            };
+            edits.push(edit.clone());
+            (edit, &item.insert_text)
         };
-        edits.push(edit);
-        edits.last().cloned()?
-    };
     if !sort_buffer_edits_by_range_and_reject_overlaps(&mut edits) {
         return None;
     }
-    let snippet_metadata = completion_snippet_metadata(item, &primary_edit);
+    let mut snippet_metadata = completion_snippet_metadata(item, new_text);
+    if primary_edit.inserted != *new_text {
+        snippet_metadata.map_ranges(|range| {
+            line_ending_adjusted_offset(buffer, new_text, range.start)
+                ..line_ending_adjusted_offset(buffer, new_text, range.end)
+        });
+    }
     Some(CompletionBufferEditPlan {
         edits,
         primary_edit: Some(primary_edit),
@@ -84,11 +93,37 @@ struct CompletionSnippetMetadata {
     tabstop_groups: Vec<Vec<Range<usize>>>,
 }
 
+impl CompletionSnippetMetadata {
+    fn map_ranges(&mut self, map: impl Fn(&Range<usize>) -> Range<usize>) {
+        let ranges = self
+            .selection
+            .iter_mut()
+            .chain(&mut self.tabstops)
+            .chain(self.tabstop_groups.iter_mut().flatten());
+        for range in ranges {
+            *range = map(range);
+        }
+    }
+}
+
+/// Converts a character offset in `text` to the same place in the text that is
+/// inserted, whose line breaks were rewritten to match the buffer.
+fn line_ending_adjusted_offset(buffer: &TextBuffer, text: &str, offset: usize) -> usize {
+    let end = text
+        .char_indices()
+        .nth(offset)
+        .map_or(text.len(), |(index, _)| index);
+    buffer
+        .with_buffer_line_endings(&text[..end])
+        .chars()
+        .count()
+}
+
 fn completion_snippet_metadata(
     item: &LspCompletionItem,
-    primary_edit: &BufferTextEdit,
+    new_text: &str,
 ) -> CompletionSnippetMetadata {
-    let inserted_len = primary_edit.inserted.chars().count();
+    let inserted_len = new_text.chars().count();
     let selection = item
         .snippet_selection
         .as_ref()
@@ -649,5 +684,25 @@ mod tests {
             end_column: 1,
             new_text: String::new(),
         }
+    }
+
+    #[test]
+    fn completion_plan_moves_snippet_ranges_when_line_endings_are_rewritten() {
+        let buffer = buffer_at_end("fn a() {}\r\nif");
+        let mut item = completion_item("if x {\n    y\n}");
+        item.snippet_selection = Some(3..4);
+        item.snippet_tabstops = vec![3..4, 11..12];
+        item.snippet_tabstop_groups = vec![vec![3..4], vec![11..12]];
+
+        let plan = completion_buffer_edit_plan(&buffer, &item, EditorSuggestInsertMode::Insert)
+            .expect("completion plan");
+
+        let edit = plan.primary_edit.expect("primary edit");
+        assert_eq!(edit.inserted, "if x {\r\n    y\r\n}");
+        assert!(plan.edits.contains(&edit));
+        assert_eq!(plan.snippet_selection, Some(3..4));
+        assert_eq!(plan.snippet_tabstops, vec![3..4, 12..13]);
+        assert_eq!(plan.snippet_tabstop_groups, vec![vec![3..4], vec![12..13]]);
+        assert_eq!(&edit.inserted[12..13], "y");
     }
 }

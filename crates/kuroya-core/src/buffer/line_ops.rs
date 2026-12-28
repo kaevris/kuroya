@@ -129,6 +129,7 @@ impl TextBuffer {
     }
 
     pub fn duplicate_lines(&mut self) -> bool {
+        let line_ending = self.preferred_line_ending();
         let edits = self
             .selected_line_blocks()
             .into_iter()
@@ -137,8 +138,8 @@ impl TextBuffer {
                 let mut inserted = self.rope.slice(source_range.clone()).to_string();
                 let duplicate_start_offset =
                     if source_range.end == self.len_chars() && !inserted.ends_with('\n') {
-                        inserted.insert(0, '\n');
-                        1
+                        inserted.insert_str(0, line_ending);
+                        line_ending.len()
                     } else {
                         0
                     };
@@ -162,6 +163,7 @@ impl TextBuffer {
             return false;
         }
 
+        let line_ending = self.preferred_line_ending();
         let edits = blocks
             .into_iter()
             .map(|block| {
@@ -175,11 +177,16 @@ impl TextBuffer {
                 LineMoveEdit {
                     edit: TextEdit {
                         range: region_range,
-                        inserted: join_line_contents(&replacement_lines, trailing_newline),
+                        inserted: join_line_contents(
+                            &replacement_lines,
+                            line_ending,
+                            trailing_newline,
+                        ),
                     },
                     block,
                     moved_block_local_start: 0,
                     replacement_lines,
+                    line_ending,
                     trailing_newline,
                 }
             })
@@ -194,6 +201,7 @@ impl TextBuffer {
             return false;
         }
 
+        let line_ending = self.preferred_line_ending();
         let edits = blocks
             .into_iter()
             .map(|block| {
@@ -208,11 +216,16 @@ impl TextBuffer {
                 LineMoveEdit {
                     edit: TextEdit {
                         range: region_range,
-                        inserted: join_line_contents(&replacement_lines, trailing_newline),
+                        inserted: join_line_contents(
+                            &replacement_lines,
+                            line_ending,
+                            trailing_newline,
+                        ),
                     },
                     block,
                     moved_block_local_start: 1,
                     replacement_lines,
+                    line_ending,
                     trailing_newline,
                 }
             })

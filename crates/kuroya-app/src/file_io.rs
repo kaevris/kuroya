@@ -1,7 +1,10 @@
 pub(crate) use crate::file_decode::{DecodedText, decode_text_bytes};
 
 use kuroya_core::TextSnapshot;
-use std::{io::Read, path::Path};
+use std::{
+    io::Read,
+    path::{Path, PathBuf},
+};
 use tokio::io::AsyncReadExt;
 
 pub(crate) const FILE_OPEN_MAX_BYTES: u64 = 16 * 1024 * 1024;
@@ -86,7 +89,7 @@ pub(crate) fn read_utf8_text_file_with_limit(
 pub(crate) async fn write_text_snapshot_atomic_async(
     path: &Path,
     text: TextSnapshot,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<PathBuf> {
     ensure_write_bytes_within_limit(text.len_bytes())?;
     crate::file_atomic_write::write_text_snapshot_atomic_async(path, text).await
 }

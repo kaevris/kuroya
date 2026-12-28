@@ -153,15 +153,10 @@ fn code_action_item_shape_is_valid(value: &Value) -> bool {
         return false;
     }
 
-    if object.get("edit").is_none()
-        && object.get("data").is_some()
-        && object.get("disabled").is_none()
-        && !resolvable_code_action_shape_is_valid(value)
-    {
-        return false;
-    }
-
-    true
+    object.get("edit").is_some()
+        || object.get("data").is_none()
+        || object.get("disabled").is_some()
+        || resolvable_code_action_shape_is_valid(value)
 }
 
 fn code_action_disabled_is_valid(value: &Value) -> bool {

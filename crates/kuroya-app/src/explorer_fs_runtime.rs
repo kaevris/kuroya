@@ -28,7 +28,7 @@ impl KuroyaApp {
                 ensure_workspace_child(&root, &old_path)?;
                 ensure_workspace_child(&root, &new_path)?;
                 ensure_existing_kind(&old_path, kind).await?;
-                if tokio::fs::try_exists(&new_path).await? {
+                if explorer_rename_target_taken(&old_path, &new_path)? {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::AlreadyExists,
                         "target already exists",
@@ -156,10 +156,71 @@ pub(crate) fn explorer_fs_path_is_workspace_child(root: &Path, path: &Path) -> b
     workspace_path_contains_lexically(root, path) && !trusted_workspace_paths_match(root, path)
 }
 
+/// Whether a rename to `new_path` only changes the letter case of the name.
+pub(crate) fn explorer_rename_changes_case_only(old_path: &Path, new_path: &Path) -> bool {
+    let (Some(old_name), Some(new_name)) = (old_path.file_name(), new_path.file_name()) else {
+        return false;
+    };
+    old_path.parent() == new_path.parent()
+        && old_name != new_name
+        && old_name.to_string_lossy().to_lowercase() == new_name.to_string_lossy().to_lowercase()
+}
+
+/// Whether something other than `old_path` is already at `new_path`.
+///
+/// File systems that ignore letter case find the file being renamed there when
+/// only the case changes, so then the names in the folder decide.
+pub(crate) fn explorer_rename_target_taken(old_path: &Path, new_path: &Path) -> io::Result<bool> {
+    match std::fs::symlink_metadata(new_path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    }
+    if !explorer_rename_changes_case_only(old_path, new_path) {
+        return Ok(true);
+    }
+    let Some(parent) = new_path.parent() else {
+        return Ok(true);
+    };
+    for entry in std::fs::read_dir(parent)? {
+        if Some(entry?.file_name().as_os_str()) == new_path.file_name() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::explorer_fs_path_is_workspace_child;
-    use std::path::PathBuf;
+    use super::{
+        explorer_fs_path_is_workspace_child, explorer_rename_changes_case_only,
+        explorer_rename_target_taken,
+    };
+    use std::{fs, path::PathBuf};
+
+    #[test]
+    fn rename_that_only_changes_case_is_not_blocked_by_the_file_itself() {
+        let root = std::env::temp_dir().join(format!("kuroya-case-rename-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let (old, new, other) = (
+            root.join("Readme.md"),
+            root.join("README.md"),
+            root.join("other.md"),
+        );
+        fs::write(&old, "old").unwrap();
+        fs::write(&other, "other").unwrap();
+
+        assert!(explorer_rename_changes_case_only(&old, &new));
+        assert!(!explorer_rename_changes_case_only(&old, &old));
+        assert!(!explorer_rename_changes_case_only(&old, &other));
+        assert!(!explorer_rename_target_taken(&old, &new).unwrap());
+        assert!(explorer_rename_target_taken(&old, &other).unwrap());
+
+        // A file with exactly the new name is a different file.
+        assert!(explorer_rename_target_taken(&new, &old).unwrap());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn explorer_fs_path_checks_preserve_raw_pathbuf_text() {

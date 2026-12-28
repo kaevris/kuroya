@@ -2,8 +2,9 @@ use crate::{
     KuroyaApp,
     lsp_installer::{
         LspInstallFailure, RepoBundleInstall, RustInstallDecision, detect_rustup,
-        download_and_install_lsp_bundle, lsp_bundle_command_override, rust_install_decision,
-        spawn_lsp_download_progress_task,
+        download_and_install_lsp_bundle, finish_lsp_bundle_install, hide_console_window,
+        lsp_bundle_command_override, rust_install_decision, spawn_lsp_download_progress_task,
+        spawnable_lsp_command,
     },
     lsp_runtime::lsp_client_key_language,
     ui_event_channel::send_ui_event,
@@ -24,8 +25,13 @@ use std::{
     },
     time::Duration,
 };
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const LSP_INSTALL_VERIFY_TIMEOUT: Duration = Duration::from_secs(30);
+/// npm and rustup can be slow, but one that hangs must not lock the prompt.
+const LSP_INSTALL_COMMAND_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+const LSP_MESSAGE_HEADER: &[u8] = b"Content-Length:";
+const LSP_VERIFY_INITIALIZE_REQUEST: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"processId":null,"rootUri":null,"capabilities":{}}}"#;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct LspEnablePrompt {
@@ -43,6 +49,7 @@ pub(crate) struct LspInstallAction {
     pub(crate) display_name: String,
     pub(crate) verify_command: String,
     pub(crate) verify_args: Vec<String>,
+    pub(crate) verify_handshake: bool,
     pub(crate) plan: LspInstallPlan,
 }
 
@@ -81,7 +88,7 @@ pub(crate) fn lsp_prompt_install_action(config: &LspServerConfig) -> Option<LspI
             let asset = definition.repo_asset_name(current_lsp_install_platform())?;
             LspInstallPlan::Repo {
                 asset,
-                launch: definition.launch.clone(),
+                launch: definition.bundle_launch().to_owned(),
             }
         }
         LspInstallKind::Npm => LspInstallPlan::Npm {
@@ -97,7 +104,7 @@ pub(crate) fn lsp_prompt_install_action(config: &LspServerConfig) -> Option<LspI
                     definition.launch.clone(),
                 ],
                 asset,
-                launch: definition.launch.clone(),
+                launch: definition.bundle_launch().to_owned(),
             }
         }
     };
@@ -106,6 +113,7 @@ pub(crate) fn lsp_prompt_install_action(config: &LspServerConfig) -> Option<LspI
         display_name: definition.display_name.clone(),
         verify_command: definition.verify.command.clone(),
         verify_args: definition.verify.args.clone(),
+        verify_handshake: definition.verify.handshake,
         plan,
     })
 }
@@ -408,13 +416,14 @@ impl KuroyaApp {
         display_name: &str,
         result: Result<(), LspInstallFailure>,
     ) {
+        // The prompt may be gone or show another language by now.
+        if let Some(definition) = registry_entry_for(language) {
+            self.lsp_installs_in_flight
+                .retain(|in_flight| *in_flight != definition.id);
+        }
         if let Some(prompt) = self.lsp_enable_prompt.as_mut()
             && prompt.language == language
         {
-            if let Some(install) = prompt.install.as_ref() {
-                self.lsp_installs_in_flight
-                    .retain(|in_flight| *in_flight != install.id);
-            }
             prompt.install_in_flight = false;
         }
         match result {
@@ -470,15 +479,10 @@ async fn run_lsp_install_and_verify(
     match &install.plan {
         LspInstallPlan::Npm { npm_fallback, .. } => {
             run_lsp_install_shell(npm_fallback).await?;
-            run_lsp_verify_command(&install.verify_command, &install.verify_args).await
+            run_lsp_verify(&install.verify_command, install).await
         }
         LspInstallPlan::Repo { asset, launch } => {
-            let binary_path = download_and_install_lsp_bundle(
-                &repo_bundle_install(install, asset, launch),
-                bytes_downloaded,
-            )
-            .await?;
-            run_lsp_verify_command(&binary_path.to_string_lossy(), &install.verify_args).await
+            install_and_verify_repo_bundle(install, asset, launch, bytes_downloaded).await
         }
         LspInstallPlan::RustupThenRepo {
             component_args,
@@ -487,18 +491,25 @@ async fn run_lsp_install_and_verify(
         } => match rust_install_decision(detect_rustup().await) {
             RustInstallDecision::Rustup => {
                 run_rustup_component_add(component_args).await?;
-                run_lsp_verify_command(&install.verify_command, &install.verify_args).await
+                run_lsp_verify(&install.verify_command, install).await
             }
             RustInstallDecision::RepoDownload => {
-                let binary_path = download_and_install_lsp_bundle(
-                    &repo_bundle_install(install, asset, launch),
-                    bytes_downloaded,
-                )
-                .await?;
-                run_lsp_verify_command(&binary_path.to_string_lossy(), &install.verify_args).await
+                install_and_verify_repo_bundle(install, asset, launch, bytes_downloaded).await
             }
         },
     }
+}
+
+async fn install_and_verify_repo_bundle(
+    install: &LspInstallAction,
+    asset: &str,
+    launch: &str,
+    bytes_downloaded: Arc<AtomicU64>,
+) -> Result<(), LspInstallFailure> {
+    let bundle = repo_bundle_install(install, asset, launch);
+    let binary_path = download_and_install_lsp_bundle(&bundle, bytes_downloaded).await?;
+    let verified = run_lsp_verify(&binary_path.to_string_lossy(), install).await;
+    finish_lsp_bundle_install(&bundle, verified)
 }
 
 fn repo_bundle_install(install: &LspInstallAction, asset: &str, launch: &str) -> RepoBundleInstall {
@@ -510,56 +521,114 @@ fn repo_bundle_install(install: &LspInstallAction, asset: &str, launch: &str) ->
 }
 
 async fn run_lsp_install_shell(shell: &str) -> Result<(), LspInstallFailure> {
-    let mut command = lsp_install_process_command(shell);
-    let output = match command.output().await {
-        Ok(output) => output,
-        Err(error) => {
-            return Err(LspInstallFailure::Shell {
-                detail: format!("could not start installer: {error}"),
-            });
-        }
-    };
+    run_lsp_install_command(
+        lsp_install_process_command(shell),
+        "installer",
+        LSP_INSTALL_COMMAND_TIMEOUT,
+    )
+    .await
+}
+
+async fn run_lsp_install_command(
+    mut command: tokio::process::Command,
+    name: &str,
+    timeout: Duration,
+) -> Result<(), LspInstallFailure> {
+    let failure = |detail: String| LspInstallFailure::Shell { detail };
+    let output = tokio::time::timeout(timeout, command.output())
+        .await
+        .map_err(|_| {
+            failure(format!(
+                "{name} did not finish within {} minutes",
+                timeout.as_secs() / 60
+            ))
+        })?
+        .map_err(|error| failure(format!("could not start {name}: {error}")))?;
     if output.status.success() {
         return Ok(());
     }
-    Err(LspInstallFailure::Shell {
-        detail: lsp_install_output_failure_detail(&output.status, &output.stderr),
-    })
+    Err(failure(lsp_install_output_failure_detail(
+        &output.status,
+        &output.stderr,
+    )))
 }
 
 async fn run_rustup_component_add(args: &[String]) -> Result<(), LspInstallFailure> {
-    let output = match tokio::process::Command::new("rustup")
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .output()
-        .await
-    {
-        Ok(output) => output,
-        Err(error) => {
-            return Err(LspInstallFailure::Shell {
-                detail: format!("could not start rustup: {error}"),
-            });
-        }
-    };
-    if output.status.success() {
-        return Ok(());
-    }
-    Err(LspInstallFailure::Shell {
-        detail: lsp_install_output_failure_detail(&output.status, &output.stderr),
-    })
-}
-
-async fn run_lsp_verify_command(command: &str, args: &[String]) -> Result<(), LspInstallFailure> {
-    let mut process = tokio::process::Command::new(command);
-    process
+    let mut command = tokio::process::Command::new("rustup");
+    hide_console_window(&mut command)
         .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
+    run_lsp_install_command(command, "rustup", LSP_INSTALL_COMMAND_TIMEOUT).await
+}
+
+async fn run_lsp_verify(
+    command: &str,
+    install: &LspInstallAction,
+) -> Result<(), LspInstallFailure> {
+    if install.verify_handshake {
+        run_lsp_verify_handshake(command, &install.verify_args).await
+    } else {
+        run_lsp_verify_command(command, &install.verify_args).await
+    }
+}
+
+fn lsp_verify_process(command: &str, args: &[String]) -> tokio::process::Command {
+    let mut process = tokio::process::Command::new(spawnable_lsp_command(command));
+    hide_console_window(&mut process)
+        .args(args)
+        .kill_on_drop(true);
+    process
+}
+
+/// Starts the server and waits for the first LSP message it sends back.
+async fn run_lsp_verify_handshake(command: &str, args: &[String]) -> Result<(), LspInstallFailure> {
+    let failure = |detail: String| LspInstallFailure::Verify { detail };
+    let mut child = lsp_verify_process(command, args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|error| failure(format!("could not start {command}: {error}")))?;
+    let (Some(mut stdin), Some(mut stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        return Err(failure(format!("could not talk to {command}")));
+    };
+    let answered = tokio::time::timeout(LSP_INSTALL_VERIFY_TIMEOUT, async {
+        let request = format!(
+            "Content-Length: {}\r\n\r\n{LSP_VERIFY_INITIALIZE_REQUEST}",
+            LSP_VERIFY_INITIALIZE_REQUEST.len()
+        );
+        stdin.write_all(request.as_bytes()).await?;
+        stdin.flush().await?;
+        let mut header = [0; LSP_MESSAGE_HEADER.len()];
+        stdout.read_exact(&mut header).await?;
+        Ok::<_, std::io::Error>(header.eq_ignore_ascii_case(LSP_MESSAGE_HEADER))
+    })
+    .await;
+    drop(stdin);
+    let _ = child.kill().await;
+    match answered {
+        Ok(Ok(true)) => Ok(()),
+        Ok(Ok(false)) => Err(failure(format!(
+            "{command} did not answer as an LSP server"
+        ))),
+        Ok(Err(error)) => Err(failure(format!(
+            "{command} stopped before answering: {error}"
+        ))),
+        Err(_) => Err(failure(format!(
+            "{command} did not answer within the verify timeout"
+        ))),
+    }
+}
+
+async fn run_lsp_verify_command(command: &str, args: &[String]) -> Result<(), LspInstallFailure> {
+    let mut process = lsp_verify_process(command, args);
+    process
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
     let mut child = match process.spawn() {
         Ok(child) => child,
         Err(error) => {
@@ -605,7 +674,7 @@ fn lsp_install_process_command(shell: &str) -> tokio::process::Command {
         command
     };
 
-    command
+    hide_console_window(&mut command)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
@@ -636,9 +705,9 @@ fn lsp_downloading_status(display_name: &str) -> String {
     format!("Downloading {display_name}…")
 }
 
-fn lsp_install_not_detected_status(display_name: &str) -> String {
+fn lsp_install_not_detected_status(display_name: &str, detail: &str) -> String {
     format!(
-        "{display_name} installed, but it was not detected on PATH yet; restart Kuroya and enable it again"
+        "{display_name} was installed but did not start: {detail}; if it was just added to PATH, restart Kuroya and enable it again"
     )
 }
 
@@ -651,8 +720,12 @@ pub(crate) fn lsp_install_failure_status(
     failure: &LspInstallFailure,
 ) -> String {
     match failure {
-        LspInstallFailure::Shell { .. } => "Install failed — see notes".to_owned(),
-        LspInstallFailure::Verify { .. } => lsp_install_not_detected_status(display_name),
+        LspInstallFailure::Shell { detail } | LspInstallFailure::Extract { detail } => {
+            format!("Could not install {display_name}: {detail}")
+        }
+        LspInstallFailure::Verify { detail } => {
+            lsp_install_not_detected_status(display_name, detail)
+        }
         LspInstallFailure::Download { detail } => {
             format!("Could not download {display_name}: {detail}")
         }
@@ -661,9 +734,6 @@ pub(crate) fn lsp_install_failure_status(
         ),
         LspInstallFailure::MissingAsset { .. } => {
             format!("{display_name} is not published yet — run the lsp-bundles workflow")
-        }
-        LspInstallFailure::Extract { detail } => {
-            format!("Could not install {display_name}: {detail}")
         }
     }
 }
@@ -695,8 +765,8 @@ mod tests {
     use super::{
         LspEnablePrompt, LspInstallAction, LspInstallFailure, LspInstallPlan,
         lsp_enable_prompt_candidate, lsp_install_button_label, lsp_install_enabled_status,
-        lsp_install_failure_status, lsp_install_not_detected_status, lsp_install_note,
-        lsp_installing_status, lsp_prompt_install_action,
+        lsp_install_failure_status, lsp_install_note, lsp_installing_status,
+        lsp_prompt_install_action, run_lsp_verify_handshake,
     };
     use crate::{
         KuroyaApp, app_startup_context::AppStartupContext, terminal::TerminalPane,
@@ -704,10 +774,7 @@ mod tests {
     };
     use kuroya_core::{
         EditorSettings, Workspace,
-        lsp_registry::{
-            current_lsp_install_platform, lsp_archive_extension, lsp_binary_on_path,
-            lsp_platform_token,
-        },
+        lsp_registry::{current_lsp_install_platform, lsp_archive_extension, lsp_platform_token},
     };
     use std::{path::PathBuf, time::Instant};
     use tokio::runtime::Runtime;
@@ -780,7 +847,7 @@ mod tests {
     fn install_action_plans_follow_the_confirmed_install_design() {
         let platform = current_lsp_install_platform();
 
-        let go = default_config("go");
+        let go = uninstalled_config("go");
         let go_action = lsp_prompt_install_action(&go).expect("go install action");
         assert_eq!(go_action.id, "go");
         assert_eq!(go_action.display_name, "gopls");
@@ -797,7 +864,7 @@ mod tests {
             }
         );
 
-        let python = default_config("python");
+        let python = uninstalled_config("python");
         let python_action = lsp_prompt_install_action(&python).expect("python install action");
         assert_eq!(python_action.id, "python");
         assert_eq!(python_action.display_name, "pyright");
@@ -809,14 +876,7 @@ mod tests {
             }
         );
 
-        let rust = default_config("rust");
-        if lsp_binary_on_path("rust-analyzer") {
-            assert!(
-                lsp_prompt_install_action(&rust).is_none(),
-                "runner images shipping rust-analyzer keep today's no-install behavior"
-            );
-            return;
-        }
+        let rust = uninstalled_config("rust");
         let rust_action = lsp_prompt_install_action(&rust).expect("rust install action");
         assert_eq!(rust_action.id, "rust");
         assert_eq!(rust_action.display_name, "rust-analyzer");
@@ -862,8 +922,8 @@ mod tests {
 
     #[test]
     fn npm_actions_use_the_npm_button_label_and_node_note() {
-        let python_action =
-            lsp_prompt_install_action(&default_config("python")).expect("python install action");
+        let python_action = lsp_prompt_install_action(&uninstalled_config("python"))
+            .expect("python install action");
         assert_eq!(lsp_install_button_label(&python_action), "Install via npm");
         assert_eq!(
             lsp_install_note(&python_action).as_deref(),
@@ -871,18 +931,66 @@ mod tests {
         );
 
         let go_action =
-            lsp_prompt_install_action(&default_config("go")).expect("go install action");
+            lsp_prompt_install_action(&uninstalled_config("go")).expect("go install action");
         assert_eq!(lsp_install_button_label(&go_action), "Install gopls");
         assert_eq!(lsp_install_note(&go_action), None);
 
-        if !lsp_binary_on_path("rust-analyzer") {
-            let rust_action =
-                lsp_prompt_install_action(&default_config("rust")).expect("rust install action");
-            assert_eq!(
-                lsp_install_button_label(&rust_action),
-                "Install rust-analyzer"
+        let rust_action =
+            lsp_prompt_install_action(&uninstalled_config("rust")).expect("rust install action");
+        assert_eq!(
+            lsp_install_button_label(&rust_action),
+            "Install rust-analyzer"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn handshake_verification_needs_an_lsp_answer() {
+        let sh = |script: &str| vec!["-c".to_owned(), script.to_owned()];
+        let runtime = Runtime::new().expect("test runtime");
+        runtime.block_on(async {
+            assert!(
+                run_lsp_verify_handshake(
+                    "sh",
+                    &sh("read line; printf 'Content-Length: 2\\r\\n\\r\\n{}'")
+                )
+                .await
+                .is_ok()
             );
-        }
+            for script in ["exit 1", "echo this is not a language server"] {
+                assert!(
+                    matches!(
+                        run_lsp_verify_handshake("sh", &sh(script)).await,
+                        Err(LspInstallFailure::Verify { .. })
+                    ),
+                    "{script}"
+                );
+            }
+        });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn npm_cmd_shims_start_without_naming_their_extension() {
+        let dir = unique_temp_dir("npm-cmd-shim");
+        std::fs::create_dir_all(&dir).unwrap();
+        let command = dir.join("sample-langserver");
+        std::fs::write(&command, "#!/bin/sh\n").unwrap();
+        std::fs::write(
+            dir.join("sample-langserver.cmd"),
+            "@echo off\r\necho Content-Length: 2\r\n",
+        )
+        .unwrap();
+
+        let result = Runtime::new()
+            .expect("test runtime")
+            .block_on(run_lsp_verify_handshake(
+                &command.to_string_lossy(),
+                &["--stdio".to_owned()],
+            ));
+
+        assert_eq!(result, Ok(()));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -932,21 +1040,17 @@ mod tests {
                     detail: "npm missing".to_owned()
                 }
             ),
-            "Install failed — see notes"
+            "Could not install bash-language-server: npm missing"
         );
-        assert!(
-            lsp_install_failure_status(
-                "clangd",
-                &LspInstallFailure::Verify {
-                    detail: "not found".to_owned()
-                }
-            )
-            .contains("PATH")
+        let not_detected = lsp_install_failure_status(
+            "clangd",
+            &LspInstallFailure::Verify {
+                detail: "not found".to_owned(),
+            },
         );
-        assert!(
-            lsp_install_not_detected_status("clangd").contains("clangd")
-                && lsp_install_not_detected_status("clangd").contains("PATH")
-        );
+        for expected in ["clangd", "not found", "PATH"] {
+            assert!(not_detected.contains(expected), "{not_detected}");
+        }
     }
 
     #[test]
@@ -974,7 +1078,7 @@ mod tests {
             app.lsp_installs_in_flight.is_empty(),
             "the per-server guard must be released"
         );
-        assert_eq!(app.status, "Install failed — see notes");
+        assert_eq!(app.status, "Could not install rust-analyzer: boom");
 
         app.lsp_installs_in_flight = vec!["rust".to_owned()];
         app.apply_lsp_install_finished(
@@ -1096,9 +1200,9 @@ mod tests {
         assert!(!prompt.install_in_flight);
     }
 
-    fn default_config(language: &str) -> kuroya_core::LspServerConfig {
-        kuroya_core::default_lsp_server_for_language(language)
-            .unwrap_or_else(|| panic!("{language} default config"))
+    /// A config whose server is never installed, whatever this machine has.
+    fn uninstalled_config(language: &str) -> kuroya_core::LspServerConfig {
+        config_with_command(language, "definitely-not-a-real-binary-xyz")
     }
 
     fn config_with_command(language: &str, command: &str) -> kuroya_core::LspServerConfig {
@@ -1127,6 +1231,7 @@ mod tests {
                 display_name: "rust-analyzer".to_owned(),
                 verify_command: "rust-analyzer".to_owned(),
                 verify_args: vec!["--version".to_owned()],
+                verify_handshake: false,
                 plan: LspInstallPlan::RustupThenRepo {
                     component_args: vec![
                         "component".to_owned(),
@@ -1170,5 +1275,42 @@ mod tests {
             now: Instant::now(),
             startup_timings: Vec::new(),
         })
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_installer_that_hangs_fails_instead_of_locking_the_prompt() {
+        let failure = super::run_lsp_install_command(
+            super::lsp_install_process_command("sleep 30"),
+            "installer",
+            std::time::Duration::from_millis(50),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(
+            failure,
+            LspInstallFailure::Shell { detail } if detail.starts_with("installer did not finish")
+        ));
+    }
+
+    #[test]
+    fn a_finished_install_releases_the_guard_after_the_prompt_moved_on() {
+        let root = unique_temp_dir("lsp-install-guard");
+        let mut app = app_for_test(root);
+        app.lsp_enable_prompt = Some(sample_prompt_with_language("dart"));
+        app.lsp_installs_in_flight = vec!["rust".to_owned()];
+
+        app.apply_lsp_install_finished(
+            "rust",
+            "rust-analyzer",
+            Err(LspInstallFailure::Shell {
+                detail: "boom".to_owned(),
+            }),
+        );
+
+        assert!(app.lsp_installs_in_flight.is_empty());
+        let prompt = app.lsp_enable_prompt.expect("the other prompt stays open");
+        assert_eq!(prompt.language, "dart");
     }
 }

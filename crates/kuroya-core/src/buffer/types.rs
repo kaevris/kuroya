@@ -157,6 +157,7 @@ pub(super) struct LineMoveEdit {
     pub(super) block: Range<usize>,
     pub(super) moved_block_local_start: usize,
     pub(super) replacement_lines: Vec<String>,
+    pub(super) line_ending: &'static str,
     pub(super) trailing_newline: bool,
 }
 

@@ -1,5 +1,6 @@
 use crate::{
     KuroyaApp,
+    file_decode::UTF8_BOM,
     file_io::write_text_atomic,
     lsp_edits::apply_lsp_edits_to_text,
     lsp_lifecycle::LSP_DISK_EDIT_MAX_BYTES,
@@ -271,6 +272,10 @@ fn read_lsp_disk_edit_text_after_metadata(
     }
     if bytes.contains(&0) {
         return Err("binary file skipped".to_owned());
+    }
+    // LSP positions do not count the byte order mark. Writing the file puts it back.
+    if bytes.starts_with(&UTF8_BOM) {
+        bytes.drain(..UTF8_BOM.len());
     }
     String::from_utf8(bytes).map_err(|_| "invalid UTF-8 file skipped".to_owned())
 }
@@ -1188,5 +1193,26 @@ mod tests {
             .unwrap()
             .as_nanos();
         std::env::temp_dir().join(format!("kuroya-{label}-{}-{nanos}", std::process::id()))
+    }
+
+    #[test]
+    fn disk_edits_ignore_the_byte_order_mark_and_keep_it() {
+        let root = temp_workspace("disk-edit-bom");
+        let path = root.join("lib.rs");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(&path, "\u{feff}old();\n").unwrap();
+        let edit = LspTextEdit {
+            path: path.clone(),
+            start_line: 1,
+            start_column: 1,
+            end_line: 1,
+            end_column: 4,
+            new_text: "new".to_owned(),
+        };
+
+        apply_lsp_disk_text_edits(&root, &path, &[edit]).unwrap();
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), "\u{feff}new();\n");
+        fs::remove_dir_all(root).unwrap();
     }
 }

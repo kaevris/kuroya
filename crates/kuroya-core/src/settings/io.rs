@@ -217,6 +217,12 @@ pub(super) fn settings_schema_version_newer_than_supported(text: &str) -> Option
 }
 
 pub(super) fn atomic_write(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    // Keep a symlinked settings file (dotfiles) a symlink and write its target.
+    let target = std::fs::symlink_metadata(path)
+        .is_ok_and(|metadata| metadata.file_type().is_symlink())
+        .then(|| std::fs::canonicalize(path))
+        .transpose()?;
+    let path = target.as_deref().unwrap_or(path);
     let temp = temporary_path(path);
     let result = (|| -> anyhow::Result<()> {
         let mut file = File::create(&temp)?;

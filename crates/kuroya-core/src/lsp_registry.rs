@@ -1,5 +1,8 @@
 use serde::Deserialize;
-use std::{path::Path, sync::LazyLock};
+use std::{
+    path::{Path, PathBuf},
+    sync::LazyLock,
+};
 
 const EMBEDDED_DEFINITIONS: &[&str] = &[
     include_str!("../../../lsps/c.toml"),
@@ -19,6 +22,7 @@ const EMBEDDED_DEFINITIONS: &[&str] = &[
 ];
 
 pub const LSP_ASSET_PLATFORM_TOKEN: &str = "{platform}";
+const WINDOWS_RUNNABLE_EXTENSIONS: &[&str] = &["exe", "cmd", "bat"];
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct LspInstallDefinition {
@@ -29,6 +33,9 @@ pub struct LspInstallDefinition {
     #[serde(default)]
     pub asset: Option<String>,
     pub launch: String,
+    /// Path of the binary inside the bundle when it is not at the root.
+    #[serde(default)]
+    pub bundle_launch: Option<String>,
     pub install: LspInstallKind,
     #[serde(default)]
     pub npm_fallback: Option<String>,
@@ -56,6 +63,10 @@ pub struct LspInstallVerifyCommand {
     pub command: String,
     #[serde(default)]
     pub args: Vec<String>,
+    /// Verify by asking the server to initialize, for servers that have no
+    /// `--version` flag.
+    #[serde(default)]
+    pub handshake: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,6 +88,10 @@ impl LspInstallDefinition {
             asset.replace(LSP_ASSET_PLATFORM_TOKEN, lsp_platform_token(platform)),
             lsp_archive_extension(platform)
         ))
+    }
+
+    pub fn bundle_launch(&self) -> &str {
+        self.bundle_launch.as_deref().unwrap_or(&self.launch)
     }
 
     pub fn npm_fallback(&self) -> Option<&str> {
@@ -130,37 +145,53 @@ pub fn current_lsp_install_platform() -> LspInstallPlatform {
 }
 
 pub fn lsp_binary_on_path(command: &str) -> bool {
-    let command = command.trim();
-    if command.is_empty() {
-        return false;
-    }
-    if command.contains('/') || command.contains('\\') {
-        return lsp_binary_candidate_exists(Path::new(command));
-    }
-    let Some(path_var) = std::env::var_os("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&path_var).any(|directory| {
-        let candidate = directory.join(command);
-        lsp_binary_candidate_exists(&candidate)
-    })
+    lsp_binary_path(command).is_some()
 }
 
-fn lsp_binary_candidate_exists(path: &Path) -> bool {
-    if path.is_file() {
-        return true;
+/// Finds the file that starts `command`, searching `PATH` for bare names.
+///
+/// On Windows this also finds the `.cmd` and `.bat` shims npm installs, which
+/// a plain process spawn does not look for.
+pub fn lsp_binary_path(command: &str) -> Option<PathBuf> {
+    let command = command.trim();
+    if command.is_empty() {
+        return None;
     }
-    #[cfg(windows)]
-    {
-        for extension in [".exe", ".cmd", ".bat"] {
-            let mut candidate = path.as_os_str().to_os_string();
-            candidate.push(extension);
-            if Path::new(&candidate).is_file() {
-                return true;
-            }
-        }
+    if command.contains('/') || command.contains('\\') {
+        let path = Path::new(command);
+        return lsp_binary_candidate(path, cfg!(windows))
+            .or_else(|| path.is_file().then(|| path.to_path_buf()));
     }
-    false
+    let path_var = std::env::var_os("PATH")?;
+    std::env::split_paths(&path_var)
+        .filter(|directory| !directory.as_os_str().is_empty())
+        .find_map(|directory| lsp_binary_candidate(&directory.join(command), cfg!(windows)))
+}
+
+fn lsp_binary_candidate(path: &Path, windows: bool) -> Option<PathBuf> {
+    if !windows {
+        return path.is_file().then(|| path.to_path_buf());
+    }
+    // npm writes an extensionless shell script next to each `.cmd` shim, and
+    // Windows cannot run it, so only runnable extensions count.
+    let runnable = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            WINDOWS_RUNNABLE_EXTENSIONS
+                .iter()
+                .any(|runnable| extension.eq_ignore_ascii_case(runnable))
+        });
+    if runnable && path.is_file() {
+        return Some(path.to_path_buf());
+    }
+    WINDOWS_RUNNABLE_EXTENSIONS.iter().find_map(|extension| {
+        let mut candidate = path.as_os_str().to_os_string();
+        candidate.push(".");
+        candidate.push(extension);
+        let candidate = PathBuf::from(candidate);
+        candidate.is_file().then_some(candidate)
+    })
 }
 
 fn parse_embedded_lsp_install_definition(text: &'static str) -> LspInstallDefinition {
@@ -172,9 +203,11 @@ fn parse_embedded_lsp_install_definition(text: &'static str) -> LspInstallDefini
 mod tests {
     use super::{
         LspInstallKind, LspInstallPlatform, current_lsp_install_platform, lsp_archive_extension,
-        lsp_binary_on_path, lsp_install_registry, lsp_platform_token, registry_entry_for,
+        lsp_binary_candidate, lsp_binary_on_path, lsp_install_registry, lsp_platform_token,
+        registry_entry_for,
     };
     use crate::default_server_configs;
+    use std::fs;
 
     #[test]
     fn registry_entries_parse_and_match_default_server_config_ids() {
@@ -374,6 +407,59 @@ mod tests {
             lsp_binary_on_path(&current_exe.to_string_lossy()),
             "path-qualified commands should resolve directly"
         );
+    }
+
+    #[test]
+    fn windows_lookup_picks_the_npm_cmd_shim_over_the_shell_script() {
+        let dir = std::env::temp_dir().join(format!("kuroya-npm-shims-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let bare = dir.join("pyright-langserver");
+        let shim = dir.join("pyright-langserver.cmd");
+        fs::write(&bare, "#!/bin/sh").unwrap();
+
+        assert_eq!(lsp_binary_candidate(&bare, true), None);
+        assert_eq!(lsp_binary_candidate(&bare, false), Some(bare.clone()));
+
+        fs::write(&shim, "@echo off").unwrap();
+        assert_eq!(lsp_binary_candidate(&bare, true), Some(shim.clone()));
+        assert_eq!(lsp_binary_candidate(&shim, true), Some(shim));
+
+        let exe = dir.join("pyright-langserver.exe");
+        fs::write(&exe, "").unwrap();
+        assert_eq!(lsp_binary_candidate(&bare, true), Some(exe));
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn servers_that_need_support_files_launch_from_the_bundle_bin_directory() {
+        for (id, bundle_launch) in [
+            ("c", "bin/clangd"),
+            ("cpp", "bin/clangd"),
+            ("lua", "bin/lua-language-server"),
+            ("go", "gopls"),
+            ("markdown", "marksman"),
+            ("rust", "rust-analyzer"),
+        ] {
+            let definition = registry_entry_for(id).unwrap_or_else(|| panic!("{id} entry"));
+            assert_eq!(definition.bundle_launch(), bundle_launch, "{id}");
+        }
+    }
+
+    #[test]
+    fn servers_without_a_version_flag_verify_with_a_handshake() {
+        for definition in lsp_install_registry() {
+            let needs_handshake =
+                matches!(definition.id.as_str(), "css" | "html" | "json" | "python");
+            assert_eq!(
+                definition.verify.handshake, needs_handshake,
+                "{}",
+                definition.id
+            );
+            if needs_handshake {
+                assert_eq!(definition.verify.args, vec!["--stdio".to_owned()]);
+            }
+        }
     }
 
     #[test]
