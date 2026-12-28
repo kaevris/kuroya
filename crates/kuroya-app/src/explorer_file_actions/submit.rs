@@ -1,6 +1,7 @@
 use crate::{
     KuroyaApp,
     explorer::{ExplorerEntryKind, ExplorerFileAction, workspace_child_path},
+    explorer_fs_runtime::{explorer_rename_changes_case_only, explorer_rename_target_taken},
     explorer_runtime::{explorer_operation_error_detail, explorer_operation_path_label},
 };
 use kuroya_core::{ProjectEntry, TextBuffer};
@@ -60,17 +61,25 @@ impl KuroyaApp {
                         return;
                     }
                 };
-                if explorer_file_action_paths_match_after_cleaning(&new_path, &path) {
+                let changes_case_only = explorer_rename_changes_case_only(&path, &new_path);
+                if !changes_case_only
+                    && explorer_file_action_paths_match_after_cleaning(&new_path, &path)
+                {
                     self.explorer_file_input.clear();
                     self.status = "Rename unchanged".to_owned();
                     return;
                 }
-                let availability = ExplorerFileActionPathAvailability::from_sources(
-                    indexed_entries,
-                    &self.buffers,
-                    self.index.files(),
-                );
-                if availability.known_or_exists(&new_path, Path::exists) {
+                let new_path_taken = if changes_case_only {
+                    explorer_rename_target_taken(&path, &new_path).unwrap_or(true)
+                } else {
+                    ExplorerFileActionPathAvailability::from_sources(
+                        indexed_entries,
+                        &self.buffers,
+                        self.index.files(),
+                    )
+                    .known_or_exists(&new_path, Path::exists)
+                };
+                if new_path_taken {
                     self.explorer_file_action = Some(ExplorerFileAction::Rename { path, kind });
                     self.status = explorer_file_action_already_exists_status(&new_path);
                     return;
