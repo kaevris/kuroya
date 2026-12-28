@@ -1,7 +1,7 @@
 use super::LoadedFileTargets;
 use crate::{
     KuroyaApp,
-    file_decode::{UTF16_LABEL_DETECT_CHARS, utf16_unsupported_label},
+    file_decode::{UTF16_LABEL_DETECT_CHARS, path_has_utf8_bom, utf16_unsupported_label},
     folding::clamp_folded_ranges_for_line_count,
     large_file_mode::buffer_uses_large_file_mode,
     lsp_lifecycle::buffer_allows_background_language,
@@ -18,12 +18,7 @@ use crate::{
     workspace_state::should_activate_loaded_file,
 };
 use kuroya_core::TextBuffer;
-use std::{
-    borrow::Cow,
-    io::Read,
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::{borrow::Cow, path::PathBuf, time::Duration};
 
 impl KuroyaApp {
     pub(super) fn apply_first_loaded_file(
@@ -204,13 +199,4 @@ impl KuroyaApp {
             );
         }
     }
-}
-
-fn path_has_utf8_bom(path: &Path) -> bool {
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return false;
-    };
-    let mut bom = [0u8; 3];
-    file.read_exact(&mut bom)
-        .is_ok_and(|()| bom == [0xEF, 0xBB, 0xBF])
 }

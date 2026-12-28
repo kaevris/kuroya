@@ -8,23 +8,36 @@ use std::{
 };
 use tokio::io::AsyncWriteExt;
 
+use crate::file_decode::{UTF8_BOM, floor_char_boundary, path_has_utf8_bom};
 use kuroya_core::TextSnapshot;
 
 const SAVE_TEMP_CREATE_ATTEMPTS: u32 = 32;
+/// Keeps the temporary name within the 255 bytes file systems allow, however
+/// long the name of the saved file is.
+const SAVE_TEMP_NAME_MAX_BYTES: usize = 64;
 static SAVE_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Saves `text` and returns the file that was written, which differs from `path`
 /// when `path` is a symlink: the link is kept and its target is replaced.
+///
+/// Opening a file strips its UTF-8 byte order mark, so a file that has one on
+/// disk gets it back here.
 pub(crate) async fn write_text_snapshot_atomic_async(
     path: &Path,
     text: TextSnapshot,
 ) -> anyhow::Result<PathBuf> {
     let target = resolve_save_symlink_async(path).await?;
     let path = target.as_path();
-    validate_save_target_async(path).await?;
+    let replaces_file = validate_save_target_async(path).await?.is_some();
+    let restore_bom = replaces_file
+        && !text.chunks().next().is_some_and(starts_with_bom)
+        && path_has_utf8_bom_async(path).await;
 
-    let (temp, mut file) = create_unique_temp_file_async(path).await?;
+    let (temp, mut file) = create_unique_temp_file_async(path, replaces_file).await?;
     let result = async {
+        if restore_bom {
+            file.write_all(&UTF8_BOM).await?;
+        }
         for chunk in text.chunks() {
             file.write_all(chunk.as_bytes()).await?;
         }
@@ -45,6 +58,17 @@ pub(crate) async fn write_text_snapshot_atomic_async(
     result.map(|()| target)
 }
 
+fn starts_with_bom(text: &str) -> bool {
+    text.as_bytes().starts_with(&UTF8_BOM)
+}
+
+async fn path_has_utf8_bom_async(path: &Path) -> bool {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || path_has_utf8_bom(&path))
+        .await
+        .unwrap_or(false)
+}
+
 async fn resolve_save_symlink_async(path: &Path) -> anyhow::Result<PathBuf> {
     match tokio::fs::symlink_metadata(path).await {
         Ok(metadata) if metadata.file_type().is_symlink() => tokio::fs::canonicalize(path)
@@ -56,10 +80,14 @@ async fn resolve_save_symlink_async(path: &Path) -> anyhow::Result<PathBuf> {
 }
 
 pub(crate) fn write_text_atomic(path: &Path, text: &str) -> anyhow::Result<()> {
-    validate_save_target(path)?;
+    let replaces_file = validate_save_target(path)?.is_some();
+    let restore_bom = replaces_file && !starts_with_bom(text) && path_has_utf8_bom(path);
 
-    let (temp, mut file) = create_unique_temp_file(path)?;
+    let (temp, mut file) = create_unique_temp_file(path, replaces_file)?;
     let result = (|| -> anyhow::Result<()> {
+        if restore_bom {
+            file.write_all(&UTF8_BOM)?;
+        }
         file.write_all(text.as_bytes())?;
         file.sync_all()?;
         drop(file);
@@ -77,15 +105,32 @@ pub(crate) fn write_text_atomic(path: &Path, text: &str) -> anyhow::Result<()> {
     result
 }
 
-fn create_unique_temp_file(path: &Path) -> anyhow::Result<(PathBuf, File)> {
+/// Options for a new temporary save file. When it will replace an existing file
+/// it starts out readable by the owner only, because it holds the new contents
+/// before the permissions of the replaced file are copied to it.
+fn temp_file_options(replaces_file: bool) -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if replaces_file {
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = replaces_file;
+    options
+}
+
+fn create_unique_temp_file(path: &Path, replaces_file: bool) -> anyhow::Result<(PathBuf, File)> {
     create_unique_temp_file_from_candidates(
         path,
+        replaces_file,
         (0..SAVE_TEMP_CREATE_ATTEMPTS).map(|attempt| temporary_path(path, attempt)),
     )
 }
 
 fn create_unique_temp_file_from_candidates<I>(
     path: &Path,
+    replaces_file: bool,
     candidates: I,
 ) -> anyhow::Result<(PathBuf, File)>
 where
@@ -93,7 +138,7 @@ where
 {
     let mut collisions = 0;
     for temp in candidates {
-        match OpenOptions::new().write(true).create_new(true).open(&temp) {
+        match temp_file_options(replaces_file).open(&temp) {
             Ok(file) => return Ok((temp, file)),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 collisions += 1;
@@ -113,13 +158,14 @@ where
     )
 }
 
-async fn create_unique_temp_file_async(path: &Path) -> anyhow::Result<(PathBuf, tokio::fs::File)> {
+async fn create_unique_temp_file_async(
+    path: &Path,
+    replaces_file: bool,
+) -> anyhow::Result<(PathBuf, tokio::fs::File)> {
     let mut collisions = 0;
     for attempt in 0..SAVE_TEMP_CREATE_ATTEMPTS {
         let temp = temporary_path(path, attempt);
-        match tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
+        match tokio::fs::OpenOptions::from(temp_file_options(replaces_file))
             .open(&temp)
             .await
         {
@@ -142,18 +188,16 @@ async fn create_unique_temp_file_async(path: &Path) -> anyhow::Result<(PathBuf, 
     )
 }
 
-fn validate_save_target(path: &Path) -> anyhow::Result<()> {
+fn validate_save_target(path: &Path) -> anyhow::Result<Option<std::fs::Metadata>> {
     ensure_path_names_file(path)?;
     ensure_parent_dir(path)?;
-    ensure_target_allows_atomic_replace(path).map(|_| ())
+    ensure_target_allows_atomic_replace(path)
 }
 
-async fn validate_save_target_async(path: &Path) -> anyhow::Result<()> {
+async fn validate_save_target_async(path: &Path) -> anyhow::Result<Option<std::fs::Metadata>> {
     ensure_path_names_file(path)?;
     ensure_parent_dir_async(path).await?;
-    ensure_target_allows_atomic_replace_async(path)
-        .await
-        .map(|_| ())
+    ensure_target_allows_atomic_replace_async(path).await
 }
 
 fn ensure_path_names_file(path: &Path) -> anyhow::Result<()> {
@@ -344,6 +388,7 @@ fn temporary_path_with_unique(path: &Path, unique: u128, sequence: u64, attempt:
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("kuroya-save");
+    let file_name = &file_name[..floor_char_boundary(file_name, SAVE_TEMP_NAME_MAX_BYTES)];
     path.with_file_name(format!(
         ".{file_name}.tmp.{}.{}.{}.{}",
         std::process::id(),
@@ -360,7 +405,6 @@ mod tests {
         ensure_target_allows_atomic_replace_async, temporary_path_with_unique,
         validate_save_target,
     };
-    #[cfg(unix)]
     use kuroya_core::TextBuffer;
     use std::{
         fs,
@@ -397,7 +441,8 @@ mod tests {
         fs::write(&stale, b"stale crash temp").unwrap();
 
         let (temp, mut file) =
-            create_unique_temp_file_from_candidates(&path, [stale.clone(), next.clone()]).unwrap();
+            create_unique_temp_file_from_candidates(&path, true, [stale.clone(), next.clone()])
+                .unwrap();
         file.write_all(b"new save temp").unwrap();
         drop(file);
 
@@ -542,6 +587,71 @@ mod tests {
                 .is_symlink()
         );
         assert_eq!(fs::read(&linked).unwrap(), b"linked");
+
+        remove_root(&path);
+    }
+
+    #[tokio::test]
+    async fn saves_keep_the_byte_order_mark_of_the_file() {
+        let path = temp_file("bom");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "\u{feff}old").unwrap();
+        let buffer = TextBuffer::from_text(1, None, "new".to_owned());
+
+        super::write_text_snapshot_atomic_async(&path, buffer.text_snapshot())
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "\u{feff}new");
+
+        super::write_text_atomic(&path, "newer").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "\u{feff}newer");
+
+        super::write_text_atomic(&path, "\u{feff}own mark").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "\u{feff}own mark");
+
+        let plain = path.with_file_name("plain.rs");
+        fs::write(&plain, "old").unwrap();
+        super::write_text_snapshot_atomic_async(&plain, buffer.text_snapshot())
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(&plain).unwrap(), "new");
+
+        remove_root(&path);
+    }
+
+    #[tokio::test]
+    async fn saves_files_with_the_longest_allowed_name() {
+        let root = temp_file("long-name");
+        fs::create_dir_all(root.parent().unwrap()).unwrap();
+        let path = root.with_file_name(format!("{}.rs", "é".repeat(126)));
+        let buffer = TextBuffer::from_text(1, None, "async".to_owned());
+
+        super::write_text_snapshot_atomic_async(&path, buffer.text_snapshot())
+            .await
+            .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"async");
+        super::write_text_atomic(&path, "sync").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"sync");
+
+        remove_root(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn temporary_save_file_for_an_existing_file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = temp_file("private-temp");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+        let (sync_temp, _) = super::create_unique_temp_file(&path, true).unwrap();
+        let (async_temp, _) = super::create_unique_temp_file_async(&path, true)
+            .await
+            .unwrap();
+        for temp in [sync_temp, async_temp] {
+            let mode = fs::metadata(&temp).unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0);
+        }
 
         remove_root(&path);
     }

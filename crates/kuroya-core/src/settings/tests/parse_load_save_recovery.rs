@@ -2034,3 +2034,25 @@ fn settings_string_maps_report_normalized_duplicate_keys() {
         BTreeMap::from([("hook".to_owned(), "warning".to_owned())])
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn save_writes_through_a_symlinked_settings_file() {
+    let path = temp_settings_path("symlink");
+    let target = path.with_file_name("dotfiles.toml");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&target, "").unwrap();
+    std::os::unix::fs::symlink("dotfiles.toml", &path).unwrap();
+
+    EditorSettings::default().save(&path).unwrap();
+
+    let link = fs::symlink_metadata(&path).unwrap();
+    assert!(link.file_type().is_symlink());
+    assert!(
+        fs::read_to_string(&target)
+            .unwrap()
+            .contains("schema_version")
+    );
+    assert_no_setting_temps(&path);
+    fs::remove_dir_all(path.parent().unwrap().parent().unwrap()).unwrap();
+}

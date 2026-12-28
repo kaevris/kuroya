@@ -21,7 +21,15 @@ const UTF16_UNSUPPORTED_DETECT_PREFIX_LE: &str = "UTF-16 LE encoded files are no
 const UTF16_UNSUPPORTED_DETECT_PREFIX_BE: &str = "UTF-16 BE encoded files are not supported";
 pub(crate) const UTF16_LABEL_DETECT_CHARS: usize = 64;
 
-const UTF8_BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
+pub(crate) const UTF8_BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
+
+pub(crate) fn path_has_utf8_bom(path: &std::path::Path) -> bool {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut bom = [0; UTF8_BOM.len()];
+    std::io::Read::read_exact(&mut file, &mut bom).is_ok_and(|()| bom == UTF8_BOM)
+}
 
 pub(crate) fn utf16_unsupported_label(text: &str) -> Option<&'static str> {
     if text.starts_with(UTF16_UNSUPPORTED_DETECT_PREFIX_LE) {
@@ -228,7 +236,7 @@ fn push_str_bounded(output: &mut String, text: &str, max_output_bytes: usize) ->
     }
 }
 
-fn floor_char_boundary(text: &str, byte_limit: usize) -> usize {
+pub(crate) fn floor_char_boundary(text: &str, byte_limit: usize) -> usize {
     let mut end = byte_limit.min(text.len());
     while !text.is_char_boundary(end) {
         end -= 1;
