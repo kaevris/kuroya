@@ -748,9 +748,13 @@ async fn download_release_asset(
             asset.name
         );
     }
-    if let Some(sidecar_url) = &asset.checksum_sidecar_url
-        && !download_url_is_pinned_to_repository(sidecar_url, &repository)
-    {
+    let Some(sidecar_url) = &asset.checksum_sidecar_url else {
+        anyhow::bail!(
+            "{} has no published checksum, so it cannot be verified",
+            asset.name
+        );
+    };
+    if !download_url_is_pinned_to_repository(sidecar_url, &repository) {
         anyhow::bail!(
             "the checksum for {} is not hosted on the pinned GitHub release endpoint",
             asset.name
@@ -762,12 +766,7 @@ async fn download_release_asset(
         .connect_timeout(UPDATE_DOWNLOAD_CONNECT_TIMEOUT)
         .build()
         .context("could not create update download client")?;
-    let expected_checksum = match &asset.checksum_sidecar_url {
-        Some(sidecar_url) => {
-            Some(fetch_installer_checksum(&client, sidecar_url, &asset.name).await?)
-        }
-        None => None,
-    };
+    let expected_checksum = fetch_installer_checksum(&client, sidecar_url, &asset.name).await?;
     let mut response = client
         .get(&asset.browser_download_url)
         .send()
@@ -814,7 +813,7 @@ async fn download_installer_file(
     asset_name: String,
     download_dir: PathBuf,
     mut chunks: tokio::sync::mpsc::Receiver<anyhow::Result<Vec<u8>>>,
-    expected_checksum: Option<String>,
+    expected_checksum: String,
     bytes_downloaded: Arc<AtomicU64>,
 ) -> anyhow::Result<PathBuf> {
     let file_name = safe_installer_file_name(&asset_name);
@@ -823,11 +822,9 @@ async fn download_installer_file(
 
     let result = async {
         stream_download_chunks(&mut chunks, &part_path, &bytes_downloaded).await?;
-        if let Some(expected_checksum) = expected_checksum.as_deref() {
-            let actual_checksum = file_sha256_hex(&part_path)?;
-            if !checksum_matches(expected_checksum, &actual_checksum) {
-                anyhow::bail!("checksum mismatch for {asset_name}");
-            }
+        let actual_checksum = file_sha256_hex(&part_path)?;
+        if !checksum_matches(&expected_checksum, &actual_checksum) {
+            anyhow::bail!("checksum mismatch for {asset_name}");
         }
         std::fs::rename(&part_path, &installer_path)
             .with_context(|| format!("could not finalize {}", installer_path.display()))?;
@@ -1651,7 +1648,7 @@ mod tests {
                     "Kuroya Setup 0.2.0.exe".to_owned(),
                     download_dir.clone(),
                     chunks,
-                    None,
+                    format!("{:x}", Sha256::digest(b"Kuroya installer")),
                     Arc::clone(&bytes_downloaded),
                 )
                 .await
@@ -1679,7 +1676,7 @@ mod tests {
                 "Kuroya-Setup-0.2.0.exe".to_owned(),
                 download_dir.clone(),
                 chunks,
-                None,
+                "0".repeat(64),
                 Arc::clone(&bytes_downloaded),
             )
             .await
@@ -1710,7 +1707,7 @@ mod tests {
                 "Kuroya-Setup-0.2.0.exe".to_owned(),
                 download_dir.clone(),
                 chunks,
-                None,
+                "0".repeat(64),
                 Arc::clone(&bytes_downloaded),
             )
             .await
@@ -1743,7 +1740,7 @@ mod tests {
                     "Kuroya-Setup-0.2.0.exe".to_owned(),
                     download_dir.clone(),
                     chunks,
-                    Some(expected_checksum),
+                    expected_checksum,
                     Arc::clone(&bytes_downloaded),
                 )
                 .await
@@ -1760,6 +1757,29 @@ mod tests {
     }
 
     #[test]
+    fn updates_without_a_published_checksum_are_not_downloaded() {
+        let runtime = tokio::runtime::Runtime::new().expect("test runtime");
+        let asset = UpdateInstallerAsset {
+            name: "Kuroya-Setup-0.2.0.exe".to_owned(),
+            browser_download_url:
+                "https://github.com/owner/repo/releases/download/v0.2.0/Kuroya-Setup-0.2.0.exe"
+                    .to_owned(),
+            checksum_sidecar_url: None,
+        };
+
+        let error = runtime
+            .block_on(download_release_asset(
+                asset,
+                "owner/repo".to_owned(),
+                Arc::new(AtomicU64::new(0)),
+            ))
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("no published checksum"), "{error}");
+    }
+
+    #[test]
     fn streaming_download_rejects_a_mismatched_checksum_sidecar() {
         let runtime = tokio::runtime::Runtime::new().expect("test runtime");
         let download_dir = temp_download_dir("stream-checksum-fail");
@@ -1772,7 +1792,7 @@ mod tests {
                 "Kuroya-Setup-0.2.0.exe".to_owned(),
                 download_dir.clone(),
                 chunks,
-                Some("0".repeat(64)),
+                "0".repeat(64),
                 Arc::clone(&bytes_downloaded),
             )
             .await
