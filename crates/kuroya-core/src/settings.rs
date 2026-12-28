@@ -49,13 +49,14 @@ pub use editor_option_types::*;
 pub use editor_ui_types::*;
 pub use git_branch::git_branch_validation_error;
 pub use git_scm_types::*;
+#[cfg(test)]
+use io::settings_schema_version_from_toml;
 use io::{
-    atomic_write, parse_settings_text_with_known_recovery, quarantine_corrupt_settings,
-    read_settings_text_with_limit, settings_read_error_is_not_found,
+    atomic_write, backup_settings_file, parse_settings_text,
+    parse_settings_text_ignoring_invalid_entries, parse_settings_text_with_known_recovery,
+    quarantine_corrupt_settings, read_settings_text_with_limit, settings_read_error_is_not_found,
     settings_schema_version_newer_than_supported,
 };
-#[cfg(test)]
-use io::{parse_settings_text, settings_schema_version_from_toml};
 #[cfg(test)]
 use minimap::MINIMAP_SECTION_HEADER_SCAN_CHAR_LIMIT;
 pub use minimap::minimap_section_header_lines;
@@ -1261,9 +1262,24 @@ pub struct EditorSettingsLoad {
     pub quarantined_path: Option<PathBuf>,
 
     pub future_schema_version: Option<u32>,
+
+    /// Entries left out because their values are not valid; they use their defaults.
+    pub ignored_entries: Vec<String>,
+    /// Copy of the file made because its next save loses ignored or newer entries.
+    pub backup_path: Option<PathBuf>,
 }
 
 impl EditorSettingsLoad {
+    fn from_settings(settings: EditorSettings) -> Self {
+        Self {
+            settings,
+            quarantined_path: None,
+            future_schema_version: None,
+            ignored_entries: Vec::new(),
+            backup_path: None,
+        }
+    }
+
     pub fn future_schema_version_status(&self) -> Option<String> {
         self.future_schema_version.map(|version| {
             format!(

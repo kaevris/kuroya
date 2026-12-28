@@ -49,14 +49,14 @@ pub use self::status::{GitStatusCounts, GitStatusEntry};
 use self::status::{GitStatusLookup, counts_from_status_lookups, status_entries};
 use anyhow::{Context, anyhow};
 use git2::{
-    BlameOptions, DiffFindOptions, Index, IndexEntry, IndexTime, ObjectType, Oid, Repository, Sort,
-    StashFlags, StatusOptions, Statuses, build::CheckoutBuilder,
+    AttrCheckFlags, AttrValue, BlameOptions, DiffFindOptions, Index, IndexEntry, IndexTime,
+    ObjectType, Oid, Repository, Sort, StashFlags, StatusOptions, Statuses, build::CheckoutBuilder,
 };
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs,
-    io::Read,
+    io::{Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -1424,11 +1424,13 @@ pub fn stage_worktree_hunk(
     let relative = worktree.relative_path(path)?;
     ensure_index_path_not_conflicted(&repo, &relative, "stage git hunk for")?;
     ensure_index_text_is_utf8(&repo, &relative)?;
+    ensure_no_external_filter(&repo, &relative)?;
     let base_text = index_text_for_path(&repo, &relative)?;
     let base_text = base_text.unwrap_or_default();
     let staged_text = apply_hunk_to_old_text(
         &base_text,
         current_text,
+        &check_in_text(&repo, &relative, current_text)?,
         hunk_index,
         Some(expected_fingerprint),
     )?;
@@ -1460,6 +1462,7 @@ pub fn unstage_staged_hunk(
     let updated_index_text = apply_hunk_to_new_text(
         head_text.as_deref().unwrap_or_default(),
         &staged_text,
+        head_text.as_deref().unwrap_or_default(),
         hunk_index,
         Some(expected_fingerprint),
     )?;
@@ -1485,12 +1488,14 @@ pub fn discard_worktree_hunk(
     let relative = worktree.relative_path(path)?;
     ensure_index_path_not_conflicted(&repo, &relative, "discard git hunk for")?;
     ensure_index_text_is_utf8(&repo, &relative)?;
+    ensure_no_external_filter(&repo, &relative)?;
     let base_text = index_text_for_path(&repo, &relative)?;
     let base_missing = base_text.is_none();
     let base_text = base_text.unwrap_or_default();
     let worktree_text = apply_hunk_to_new_text(
         &base_text,
         current_text,
+        &base_text_for_worktree(&repo, &relative, &base_text, current_text)?,
         hunk_index,
         Some(expected_fingerprint),
     )?;
@@ -1811,6 +1816,90 @@ fn ensure_blob_is_utf8(repo: &Repository, id: Oid, relative: &Path) -> anyhow::R
         anyhow::bail!("{label} is not valid UTF-8; stage, unstage or discard the whole file");
     }
     Ok(())
+}
+
+// libgit2 does not run external filters such as LFS, so a hunk would mix filtered and raw content.
+fn ensure_no_external_filter(repo: &Repository, relative: &Path) -> anyhow::Result<()> {
+    let value = repo.get_attr(relative, "filter", AttrCheckFlags::default())?;
+    let AttrValue::String(name) = AttrValue::from_string(value) else {
+        return Ok(());
+    };
+    let config = repo.config()?;
+    let configured = ["clean", "smudge", "process"].iter().any(|command| {
+        config
+            .get_string(&format!("filter.{name}.{command}"))
+            .is_ok_and(|command| !command.is_empty())
+    });
+    if configured {
+        let label =
+            git_path_label_from_path(relative).unwrap_or_else(|| "selected file".to_owned());
+        anyhow::bail!(
+            "{label} uses an external git filter; stage or discard it with the git command line"
+        );
+    }
+    Ok(())
+}
+
+/// Returns `text` as git would store it, for example with LF endings under `core.autocrlf`.
+fn check_in_text(repo: &Repository, relative: &Path, text: &str) -> anyhow::Result<String> {
+    let mut writer = repo.blob_writer(Some(Path::new(&git_path_display(relative))))?;
+    writer.write_all(text.as_bytes())?;
+    let id = writer.commit()?;
+    let blob = repo.find_blob(id)?;
+    Ok(std::str::from_utf8(blob.content())?.to_owned())
+}
+
+/// Gives the index text CRLF endings when the worktree file has them only because git converts
+/// them, so that restored lines match the rest of the file.
+fn base_text_for_worktree(
+    repo: &Repository,
+    relative: &Path,
+    base_text: &str,
+    current_text: &str,
+) -> anyhow::Result<String> {
+    let newlines = current_text.matches('\n').count();
+    let worktree_uses_crlf = if newlines == 0 {
+        checkout_writes_crlf(repo, relative)?
+    } else {
+        current_text.matches("\r\n").count() * 2 >= newlines
+    };
+    if worktree_uses_crlf && base_text.contains('\n') {
+        let crlf_text = base_text.replace("\r\n", "\n").replace('\n', "\r\n");
+        if !check_in_text(repo, relative, &crlf_text)?.contains("\r\n") {
+            return Ok(crlf_text);
+        }
+    }
+    Ok(base_text.to_owned())
+}
+
+fn checkout_writes_crlf(repo: &Repository, relative: &Path) -> anyhow::Result<bool> {
+    let text = repo.get_attr(relative, "text", AttrCheckFlags::default())?;
+    let text = AttrValue::from_string(text);
+    if text == AttrValue::False {
+        return Ok(false);
+    }
+    match repo.get_attr(relative, "eol", AttrCheckFlags::default())? {
+        Some("crlf") => return Ok(true),
+        Some("lf") => return Ok(false),
+        _ => {}
+    }
+    let config = repo.config()?;
+    if let Ok(auto_crlf) = config.get_string("core.autocrlf") {
+        if auto_crlf.eq_ignore_ascii_case("input") {
+            return Ok(false);
+        }
+        if config.get_bool("core.autocrlf").unwrap_or(false) {
+            return Ok(true);
+        }
+    }
+    if text == AttrValue::Unspecified {
+        return Ok(false);
+    }
+    Ok(match config.get_string("core.eol").as_deref() {
+        Ok("crlf") => true,
+        Ok("lf") => false,
+        _ => cfg!(windows),
+    })
 }
 
 fn write_index_text(repo: &Repository, relative: &Path, text: &str) -> anyhow::Result<()> {

@@ -49,7 +49,8 @@ pub(crate) struct AppStartupContext {
 }
 
 impl AppStartupContext {
-    pub(crate) fn load(cc: &eframe::CreationContext<'_>) -> anyhow::Result<Self> {
+    /// Also returns the status to show when parts of the settings file were not used.
+    pub(crate) fn load(cc: &eframe::CreationContext<'_>) -> anyhow::Result<(Self, Option<String>)> {
         let mut startup_profiler = StartupProfiler::start(Instant::now());
         let runtime = create_runtime()?;
         let (tx, rx) = ui_event_channel();
@@ -62,7 +63,8 @@ impl AppStartupContext {
         let workspace = Workspace::new(workspace_root);
         startup_profiler.record("Initialize runtime");
 
-        let settings = load_startup_app_settings(&workspace.root, &app_state).unwrap_or_default();
+        let (settings, settings_status) =
+            load_startup_app_settings(&workspace.root, &app_state).unwrap_or_default();
         startup_profiler.record("Load settings");
 
         install_fonts(&cc.egui_ctx, &workspace.root, &settings);
@@ -138,7 +140,7 @@ impl AppStartupContext {
         let now = Instant::now();
         let startup_timings = startup_profiler.into_entries();
 
-        Ok(Self {
+        let context = Self {
             runtime,
             tx,
             rx,
@@ -155,7 +157,8 @@ impl AppStartupContext {
             trusted_workspaces: app_state.trusted_workspaces,
             now,
             startup_timings,
-        })
+        };
+        Ok((context, settings_status))
     }
 }
 
@@ -277,13 +280,13 @@ fn startup_session_file_has_quarantine_artifacts(session_file: &Path) -> bool {
 fn load_startup_app_settings(
     workspace_root: &Path,
     app_state: &AppState,
-) -> anyhow::Result<EditorSettings> {
+) -> anyhow::Result<(EditorSettings, Option<String>)> {
     let loaded = load_app_settings(workspace_root)?;
     let mut settings = loaded.settings;
     if loaded.source.applies_startup_app_state_fallback() {
         apply_app_state_settings_fallback(&mut settings, app_state);
     }
-    Ok(settings)
+    Ok((settings, loaded.unused_settings_status))
 }
 
 fn startup_file_watcher(workspace_root: &Path, workspace_placeholder: bool) -> Option<FileWatcher> {
@@ -647,7 +650,7 @@ mod tests {
             ..AppState::default()
         };
 
-        let settings = load_startup_app_settings(&root, &app_state).unwrap();
+        let (settings, _) = load_startup_app_settings(&root, &app_state).unwrap();
 
         assert!(settings.vim_keybindings);
         assert_eq!(
@@ -686,7 +689,7 @@ mod tests {
             ..AppState::default()
         };
 
-        let settings = load_startup_app_settings(&root, &app_state).unwrap();
+        let (settings, _) = load_startup_app_settings(&root, &app_state).unwrap();
 
         assert!(!settings.vim_keybindings);
         assert!(settings.vim.disabled_bindings.is_empty());

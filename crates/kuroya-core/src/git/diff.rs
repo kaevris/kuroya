@@ -391,6 +391,14 @@ impl DiffHunkLines {
 }
 
 pub(super) fn diff_hunks(old: &str, new: &str) -> Vec<DiffHunk> {
+    diff_hunks_with_context_lines(old, new)
+        .into_iter()
+        .map(|(hunk, _)| hunk)
+        .collect()
+}
+
+/// Pairs every hunk with the old and new line numbers of its unchanged lines.
+fn diff_hunks_with_context_lines(old: &str, new: &str) -> Vec<(DiffHunk, Vec<(usize, usize)>)> {
     let options = DiffOptions {
         hide_unchanged_regions_reveal_line_count: 0,
         ..DiffOptions::default()
@@ -402,9 +410,15 @@ pub(super) fn diff_hunks(old: &str, new: &str) -> Vec<DiffHunk> {
             let mut deletions = 0usize;
             let mut old_text = Vec::with_capacity(hunk.old_lines);
             let mut new_text = Vec::with_capacity(hunk.new_lines);
+            let mut context_lines = Vec::new();
             for line in &hunk.lines {
                 match line {
-                    DiffLine::Context { text, .. } => {
+                    DiffLine::Context {
+                        old_line,
+                        new_line,
+                        text,
+                    } => {
+                        context_lines.push((*old_line, *new_line));
                         old_text.push(text.clone());
                         new_text.push(text.clone());
                     }
@@ -418,7 +432,7 @@ pub(super) fn diff_hunks(old: &str, new: &str) -> Vec<DiffHunk> {
                     }
                 }
             }
-            DiffHunk {
+            let hunk = DiffHunk {
                 old_start: hunk.old_start,
                 old_lines: hunk.old_lines,
                 new_start: hunk.new_start,
@@ -427,7 +441,8 @@ pub(super) fn diff_hunks(old: &str, new: &str) -> Vec<DiffHunk> {
                 deletions,
                 old_text,
                 new_text,
-            }
+            };
+            (hunk, context_lines)
         })
         .collect()
 }
@@ -586,42 +601,60 @@ fn ensure_diff_text_within_limit(
     Ok(())
 }
 
+/// `new_replacement` is `new` as it has to be written next to `old`, line for line.
 pub(super) fn apply_hunk_to_old_text(
     old: &str,
     new: &str,
+    new_replacement: &str,
     hunk_index: usize,
     expected_fingerprint: Option<u64>,
 ) -> anyhow::Result<String> {
-    let hunk = selected_hunk(old, new, hunk_index, expected_fingerprint)?;
+    ensure_same_line_count(new, new_replacement)?;
+    let (hunk, context_lines) = selected_hunk(old, new, hunk_index, expected_fingerprint)?;
     apply_hunk_with_original_endings(
         old,
         hunk.old_range()
             .ok_or_else(|| anyhow!("git hunk range is invalid"))?,
         &hunk.old_text,
-        new,
+        new_replacement,
         hunk.new_range()
             .ok_or_else(|| anyhow!("git hunk range is invalid"))?,
         &hunk.new_text,
+        context_lines,
     )
 }
 
+/// `old_replacement` is `old` as it has to be written next to `new`, line for line.
 pub(super) fn apply_hunk_to_new_text(
     old: &str,
     new: &str,
+    old_replacement: &str,
     hunk_index: usize,
     expected_fingerprint: Option<u64>,
 ) -> anyhow::Result<String> {
-    let hunk = selected_hunk(old, new, hunk_index, expected_fingerprint)?;
+    ensure_same_line_count(old, old_replacement)?;
+    let (hunk, context_lines) = selected_hunk(old, new, hunk_index, expected_fingerprint)?;
     apply_hunk_with_original_endings(
         new,
         hunk.new_range()
             .ok_or_else(|| anyhow!("git hunk range is invalid"))?,
         &hunk.new_text,
-        old,
+        old_replacement,
         hunk.old_range()
             .ok_or_else(|| anyhow!("git hunk range is invalid"))?,
         &hunk.old_text,
+        context_lines
+            .into_iter()
+            .map(|(old_line, new_line)| (new_line, old_line))
+            .collect(),
     )
+}
+
+fn ensure_same_line_count(text: &str, converted: &str) -> anyhow::Result<()> {
+    if text.lines().count() != converted.lines().count() {
+        return Err(anyhow!("git filters changed the number of lines"));
+    }
+    Ok(())
 }
 
 fn selected_hunk(
@@ -629,15 +662,15 @@ fn selected_hunk(
     new: &str,
     hunk_index: usize,
     expected_fingerprint: Option<u64>,
-) -> anyhow::Result<DiffHunk> {
-    let hunk = diff_hunks(old, new)
+) -> anyhow::Result<(DiffHunk, Vec<(usize, usize)>)> {
+    let (hunk, context_lines) = diff_hunks_with_context_lines(old, new)
         .into_iter()
         .nth(hunk_index)
         .ok_or_else(|| anyhow!("git hunk {hunk_index} was not found"))?;
     if expected_fingerprint.is_some_and(|fingerprint| hunk.fingerprint() != fingerprint) {
         return Err(anyhow!("git hunk no longer matches the selected hunk"));
     }
-    Ok(hunk)
+    Ok((hunk, context_lines))
 }
 
 struct SourceLine<'a> {
@@ -676,6 +709,7 @@ fn apply_hunk_with_original_endings(
     replacement_source: &str,
     replacement_range: std::ops::Range<usize>,
     replacement_expected: &[String],
+    context_lines: Vec<(usize, usize)>,
 ) -> anyhow::Result<String> {
     let source_lines = split_source_lines(source);
 
@@ -690,7 +724,14 @@ fn apply_hunk_with_original_endings(
         replacement_expected.to_vec(),
     )?;
 
-    let replacement_lines = split_source_lines(replacement_source);
+    let mut replacement_lines = split_source_lines(replacement_source);
+    // Unchanged lines stay as they are, even when only their line ending differs.
+    for (source_line, replacement_line) in context_lines {
+        let raw = source_lines[source_line - 1].raw;
+        if raw.ends_with('\n') {
+            replacement_lines[replacement_line - 1].raw = raw;
+        }
+    }
     let mut raw_lines = Vec::with_capacity(
         source_lines
             .len()
@@ -708,7 +749,7 @@ fn apply_hunk_with_original_endings(
     raw_lines.extend(source_lines[source_range.end..].iter().map(|l| l.raw));
     Ok(join_source_lines_with_endings(
         &raw_lines,
-        text_ends_with_newline(source, replacement_source),
+        final_line_ending(source, replacement_source),
     ))
 }
 
@@ -734,14 +775,14 @@ pub(super) fn replace_hunk_lines(
     Ok(())
 }
 
-fn join_source_lines_with_endings(raw_lines: &[&str], final_newline: bool) -> String {
+fn join_source_lines_with_endings(raw_lines: &[&str], final_ending: &str) -> String {
     let mut text = raw_lines.concat();
     let Some(last) = raw_lines.last() else {
         return String::new();
     };
-    if final_newline {
+    if !final_ending.is_empty() {
         if !last.ends_with('\n') {
-            text.push('\n');
+            text.push_str(final_ending);
         }
     } else if last.ends_with("\r\n") {
         text.truncate(text.len() - "\r\n".len());
@@ -751,8 +792,19 @@ fn join_source_lines_with_endings(raw_lines: &[&str], final_newline: bool) -> St
     text
 }
 
-fn text_ends_with_newline(primary: &str, fallback: &str) -> bool {
-    primary.ends_with('\n') || (primary.is_empty() && fallback.ends_with('\n'))
+fn final_line_ending<'a>(primary: &'a str, fallback: &'a str) -> &'a str {
+    let text = if primary.is_empty() {
+        fallback
+    } else {
+        primary
+    };
+    if text.ends_with("\r\n") {
+        "\r\n"
+    } else if text.ends_with('\n') {
+        "\n"
+    } else {
+        ""
+    }
 }
 
 fn inferred_empty_hunk_start(hunk: &[DiffLine], old_side: bool) -> usize {

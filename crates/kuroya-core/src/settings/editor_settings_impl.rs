@@ -1094,29 +1094,27 @@ impl EditorSettings {
             }
             Err(_) => return Self::recover_default_settings_with(path, &mut quarantine),
         };
-        let loaded = parse_settings_text_with_known_recovery(&text);
-
-        match loaded {
-            Ok((settings, should_save_migration)) => {
-                if should_save_migration {
-                    settings.save(path)?;
-                }
-                Ok(EditorSettingsLoad {
-                    settings,
-                    quarantined_path: None,
-                    future_schema_version: None,
-                })
+        if let Ok((settings, should_save_migration)) = parse_settings_text(&text) {
+            if should_save_migration {
+                settings.save(path)?;
             }
-            Err(_) => {
-                if let Some(version) = settings_schema_version_newer_than_supported(&text) {
-                    return Ok(EditorSettingsLoad {
-                        settings: Self::default(),
-                        quarantined_path: None,
-                        future_schema_version: Some(version),
-                    });
-                }
-                Self::recover_default_settings_with(path, quarantine)
-            }
+            return Ok(EditorSettingsLoad::from_settings(settings));
+        }
+        if let Some(version) = settings_schema_version_newer_than_supported(&text) {
+            return Ok(EditorSettingsLoad {
+                future_schema_version: Some(version),
+                backup_path: backup_settings_file(path, &text, "newer").ok(),
+                ..EditorSettingsLoad::from_settings(Self::default())
+            });
+        }
+        match parse_settings_text_ignoring_invalid_entries(&text) {
+            // The file is left as written, so the ignored entries can still be corrected.
+            Ok((settings, ignored_entries)) => Ok(EditorSettingsLoad {
+                ignored_entries,
+                backup_path: backup_settings_file(path, &text, "corrupt").ok(),
+                ..EditorSettingsLoad::from_settings(settings)
+            }),
+            Err(_) => Self::recover_default_settings_with(path, quarantine),
         }
     }
 
@@ -1127,11 +1125,9 @@ impl EditorSettings {
     }
 
     fn create_default_settings_load(path: &Path) -> anyhow::Result<EditorSettingsLoad> {
-        Ok(EditorSettingsLoad {
-            settings: Self::create_default_settings(path)?,
-            quarantined_path: None,
-            future_schema_version: None,
-        })
+        Ok(EditorSettingsLoad::from_settings(
+            Self::create_default_settings(path)?,
+        ))
     }
 
     pub(super) fn recover_default_settings_with(
@@ -1154,9 +1150,8 @@ impl EditorSettings {
             }
         };
         Ok(EditorSettingsLoad {
-            settings,
             quarantined_path,
-            future_schema_version: None,
+            ..EditorSettingsLoad::from_settings(settings)
         })
     }
 

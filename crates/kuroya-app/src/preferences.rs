@@ -31,12 +31,15 @@ impl AppSettingsLoadSource {
 pub(crate) struct AppSettingsLoad {
     pub(crate) settings: EditorSettings,
     pub(crate) quarantined_path: Option<PathBuf>,
+    /// Tells which parts of the settings file were not used, if any.
+    pub(crate) unused_settings_status: Option<String>,
     pub(crate) source: AppSettingsLoadSource,
 }
 
 impl AppSettingsLoad {
     fn loaded(loaded: EditorSettingsLoad) -> Self {
         Self {
+            unused_settings_status: unused_settings_status(&loaded),
             settings: loaded.settings,
             quarantined_path: loaded.quarantined_path,
             source: AppSettingsLoadSource::Loaded,
@@ -53,7 +56,10 @@ pub(crate) fn load_app_settings(root: &Path) -> anyhow::Result<AppSettingsLoad> 
     }
 
     let mut loaded = EditorSettings::load_or_create_with_recovery(&path)?;
-    if sanitize_vim_settings_for_runtime(&mut loaded.settings.vim) {
+    if sanitize_vim_settings_for_runtime(&mut loaded.settings.vim)
+        && loaded.ignored_entries.is_empty()
+        && loaded.future_schema_version.is_none()
+    {
         let _ = loaded.settings.save(&path);
     }
     Ok(AppSettingsLoad::loaded(loaded))
@@ -63,6 +69,7 @@ fn default_app_settings_load(source: AppSettingsLoadSource) -> AppSettingsLoad {
     AppSettingsLoad {
         settings: EditorSettings::default(),
         quarantined_path: None,
+        unused_settings_status: None,
         source,
     }
 }
@@ -170,8 +177,9 @@ impl KuroyaApp {
                 self.theme_picker_selected = self.selected_theme_picker_index();
                 match source {
                     AppSettingsLoadSource::Loaded => {
-                        self.status =
-                            settings_reload_status(&path, loaded.quarantined_path.as_deref());
+                        self.status = loaded.unused_settings_status.clone().unwrap_or_else(|| {
+                            settings_reload_status(&path, loaded.quarantined_path.as_deref())
+                        });
                         self.sync_app_state_settings_after_reload(&previous_settings);
                     }
                     AppSettingsLoadSource::MissingDefault => {
@@ -180,6 +188,9 @@ impl KuroyaApp {
                 }
                 if keep_settings_panel_draft {
                     self.status.push_str(SETTINGS_RELOAD_KEPT_DRAFT_NOTE);
+                }
+                if loaded.unused_settings_status.is_some() {
+                    self.ingest_status_toast();
                 }
                 self.theme_dirty = true;
                 self.fonts_dirty = true;
@@ -310,6 +321,8 @@ impl KuroyaApp {
     }
 }
 
+const IGNORED_SETTINGS_STATUS_MAX_ENTRIES: usize = 3;
+const IGNORED_SETTING_LABEL_MAX_CHARS: usize = 48;
 const SETTINGS_RELOAD_KEPT_DRAFT_NOTE: &str =
     "; kept unsaved settings changes; external changes loaded for other settings";
 
@@ -344,6 +357,44 @@ pub(crate) fn settings_reload_status(path: &Path, quarantined_path: Option<&Path
         }
         None => format!("Loaded settings from {}", path.as_ref()),
     }
+}
+
+fn unused_settings_status(loaded: &EditorSettingsLoad) -> Option<String> {
+    let mut status = if let Some(version) = loaded.future_schema_version {
+        format!(
+            "Could not use settings from a newer version of Kuroya (schema {version}), using defaults"
+        )
+    } else if loaded.ignored_entries.is_empty() {
+        return None;
+    } else {
+        let entries = loaded
+            .ignored_entries
+            .iter()
+            .take(IGNORED_SETTINGS_STATUS_MAX_ENTRIES)
+            .map(|entry| {
+                sanitized_display_label_cow(entry, IGNORED_SETTING_LABEL_MAX_CHARS, "unnamed entry")
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let hidden = loaded
+            .ignored_entries
+            .len()
+            .saturating_sub(IGNORED_SETTINGS_STATUS_MAX_ENTRIES);
+        let more = if hidden > 0 {
+            format!(" and {hidden} more")
+        } else {
+            String::new()
+        };
+        format!("Could not use settings {entries}{more}, using their defaults")
+    };
+    match &loaded.backup_path {
+        Some(backup) => {
+            status.push_str("; original file copied to ");
+            status.push_str(display_path_label_cow(backup).as_ref());
+        }
+        None => status.push_str("; the file has no backup, so saving settings will overwrite it"),
+    }
+    Some(status)
 }
 
 fn settings_reload_missing_default_status(path: &Path) -> String {
@@ -400,7 +451,7 @@ mod tests {
     use super::{
         AppSettingsLoadSource, KuroyaApp, load_app_settings, settings_create_failed_status,
         settings_load_failed_status, settings_opening_status, settings_path_status_label,
-        settings_reload_missing_default_status, settings_reload_status,
+        settings_reload_missing_default_status, settings_reload_status, unused_settings_status,
     };
     use crate::{
         app_startup_context::AppStartupContext,
@@ -765,6 +816,61 @@ mod tests {
         assert_eq!(app.settings.word_separators, ".");
         assert_eq!(app.status, settings_reload_status(&settings, None));
         remove_root(&root);
+    }
+
+    #[test]
+    fn reload_settings_names_ignored_entries_and_keeps_the_file() {
+        let root = temp_root("ignored-entries-status");
+        let settings = settings_path(&root);
+        fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        let text = "word_separators = \".\"\nfont_size = \"big\"\n\
+                    [vim]\ndisabled_bindings = [\"<Missing>\"]\n\
+                    [theme]\nbackground = \"red\"\n";
+        fs::write(&settings, text).unwrap();
+        let mut app = app_for_test(root.clone());
+
+        app.reload_settings();
+
+        assert_eq!(app.settings.word_separators, ".");
+        assert!(app.status.contains("font_size"), "{}", app.status);
+        assert!(app.status.contains("theme.background"), "{}", app.status);
+        assert!(app.status.contains("settings.toml.corrupt."));
+        assert_eq!(fs::read_to_string(&settings).unwrap(), text);
+        remove_root(&root);
+    }
+
+    #[test]
+    fn reload_settings_reports_and_backs_up_a_newer_settings_file() {
+        let root = temp_root("newer-settings-status");
+        let settings = settings_path(&root);
+        fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        let text = "schema_version = 9999\nfont_size = 15.0\n";
+        fs::write(&settings, text).unwrap();
+        let mut app = app_for_test(root.clone());
+
+        app.reload_settings();
+
+        assert!(app.status.contains("schema 9999"), "{}", app.status);
+        assert!(app.status.contains("settings.toml.newer."));
+        assert_eq!(fs::read_to_string(&settings).unwrap(), text);
+        remove_root(&root);
+    }
+
+    #[test]
+    fn unused_settings_status_sanitizes_and_bounds_entries() {
+        let root = temp_root("unused-status-bounds");
+        let mut loaded =
+            EditorSettings::load_or_create_with_recovery(&settings_path(&root)).unwrap();
+        remove_root(&root);
+        assert_eq!(unused_settings_status(&loaded), None);
+
+        loaded.ignored_entries = vec![format!("bad\n\u{202e}{}", "x".repeat(500)); 9];
+        let status = unused_settings_status(&loaded).unwrap();
+
+        assert!(!status.contains('\n') && !status.contains('\u{202e}'));
+        assert!(status.contains("and 6 more"), "{status}");
+        assert!(status.contains("no backup"), "{status}");
+        assert!(status.chars().count() < 400);
     }
 
     #[test]

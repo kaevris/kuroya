@@ -287,6 +287,233 @@ mod process_job {
     }
 }
 
+/// Stops everything a terminal started, not only its direct child.
+///
+/// portable-pty runs the child through `setsid`, so the child's pid is also its session id
+/// and process group id. Ids are only signaled while they cannot have been reused:
+/// - The child's own group is signaled only before the child is reaped. Even a zombie
+///   keeps its pid and group id reserved. `claimed` decides who comes first: a stop, which
+///   the reaper then waits for, or the reaper, after which a stop does nothing.
+/// - The foreground group (a job of an interactive shell) is signaled only right after
+///   checking that it still has a live process in the child's session.
+#[cfg(unix)]
+mod process_group {
+    use crossbeam_channel::{Receiver, Sender, bounded, select};
+    use portable_pty::MasterPty;
+    use std::{
+        os::fd::{AsRawFd, BorrowedFd, OwnedFd},
+        sync::{
+            Condvar, Mutex, PoisonError,
+            atomic::{AtomicBool, Ordering},
+        },
+        thread,
+        time::{Duration, Instant},
+    };
+
+    const STOP_GRACE: Duration = Duration::from_secs(2);
+    const STOP_POLL_INTERVAL: Duration = Duration::from_millis(20);
+    const QUIT_WAIT: Duration = Duration::from_secs(3);
+
+    static ACTIVE_RUNS: Mutex<usize> = Mutex::new(0);
+    static ACTIVE_RUNS_CHANGED: Condvar = Condvar::new();
+
+    /// Counts a terminal run from before its spawn until its child is reaped.
+    pub(crate) struct ActiveRun;
+
+    impl ActiveRun {
+        pub(crate) fn begin() -> Self {
+            *ACTIVE_RUNS.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+            Self
+        }
+    }
+
+    impl Drop for ActiveRun {
+        fn drop(&mut self) {
+            *ACTIVE_RUNS.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
+            ACTIVE_RUNS_CHANGED.notify_all();
+        }
+    }
+
+    /// The threads that stop processes die with the app, so quitting waits for them.
+    /// Every session must have been closed first.
+    pub(crate) fn wait_for_stopped_processes_on_quit() {
+        let runs = ACTIVE_RUNS.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = ACTIVE_RUNS_CHANGED.wait_timeout_while(runs, QUIT_WAIT, |runs| *runs > 0);
+    }
+
+    pub(crate) struct TerminalProcessGroup {
+        session: libc::pid_t,
+        master: Mutex<Option<OwnedFd>>,
+        claimed: AtomicBool,
+        tx_stopped: Sender<()>,
+        rx_stopped: Receiver<()>,
+    }
+
+    impl TerminalProcessGroup {
+        pub(crate) fn new(child_pid: Option<u32>, master: &dyn MasterPty) -> Self {
+            let session = child_pid
+                .and_then(|pid| libc::pid_t::try_from(pid).ok())
+                .unwrap_or(0);
+            // The master itself is owned by the resize thread, which may close it first.
+            let master = master.as_raw_fd().and_then(|fd| {
+                unsafe { BorrowedFd::borrow_raw(fd) }
+                    .try_clone_to_owned()
+                    .ok()
+            });
+            let (tx_stopped, rx_stopped) = bounded(1);
+            Self {
+                session,
+                master: Mutex::new(master),
+                claimed: AtomicBool::new(false),
+                tx_stopped,
+                rx_stopped,
+            }
+        }
+
+        /// Blocks for up to the grace period. Returns false when the process is already
+        /// being stopped or has finished.
+        pub(crate) fn kill(&self) -> bool {
+            if self.claimed.swap(true, Ordering::SeqCst) {
+                return false;
+            }
+
+            // Read before signaling: the terminal forgets the group once the shell exits.
+            let foreground = self.take_foreground_group();
+            for signal in [libc::SIGHUP, libc::SIGTERM] {
+                self.signal_groups(foreground, signal);
+            }
+
+            let deadline = Instant::now() + STOP_GRACE;
+            while self.group_is_alive(self.session)
+                || foreground.is_some_and(|group| self.group_is_alive(group))
+            {
+                if Instant::now() >= deadline {
+                    self.signal_groups(foreground, libc::SIGKILL);
+                    break;
+                }
+                thread::sleep(STOP_POLL_INTERVAL);
+            }
+            let _ = self.tx_stopped.try_send(());
+            true
+        }
+
+        /// Blocks until the child may be reaped. Until the terminal output ends the UI still
+        /// offers to stop it, so the ids stay reserved that long. Returns false when a stop
+        /// ended the wait: the output may then still be held open by a detached process.
+        pub(crate) fn wait_until_reapable(&self, rx_reader_done: &Receiver<()>) -> bool {
+            self.wait_for_exit();
+            let reader_done = select! {
+                recv(rx_reader_done) -> _ => true,
+                recv(self.rx_stopped) -> _ => false,
+            };
+            if reader_done && self.claimed.swap(true, Ordering::SeqCst) {
+                let _ = self.rx_stopped.recv();
+            }
+            reader_done
+        }
+
+        fn wait_for_exit(&self) {
+            loop {
+                let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                let result = unsafe {
+                    libc::waitid(
+                        libc::P_PID,
+                        self.session as libc::id_t,
+                        &mut info,
+                        libc::WEXITED | libc::WNOWAIT,
+                    )
+                };
+                if result == 0
+                    || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+                {
+                    return;
+                }
+            }
+        }
+
+        // Closes the descriptor, so that programs writing to an abandoned terminal fail
+        // instead of blocking during the grace period.
+        fn take_foreground_group(&self) -> Option<libc::pid_t> {
+            let master = self
+                .master
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()?;
+            let group = unsafe { libc::tcgetpgrp(master.as_raw_fd()) };
+            (group > 1 && group != self.session).then_some(group)
+        }
+
+        fn signal_groups(&self, foreground: Option<libc::pid_t>, signal: libc::c_int) {
+            if let Some(group) = foreground
+                && self.group_is_alive(group)
+            {
+                unsafe { libc::kill(-group, signal) };
+            }
+            // 0 and -1 would address this app's own group and every process.
+            if self.session > 1 {
+                unsafe { libc::kill(-self.session, signal) };
+            }
+        }
+
+        /// Whether the group has a process in this session that is not a zombie.
+        #[cfg(target_os = "linux")]
+        fn group_is_alive(&self, group: libc::pid_t) -> bool {
+            if group <= 1 || unsafe { libc::kill(-group, 0) } != 0 {
+                return false;
+            }
+            let is_member = |pid: &str| {
+                process_stat(pid).is_some_and(|(state, process_group, session)| {
+                    !matches!(state, 'Z' | 'X') && process_group == group && session == self.session
+                })
+            };
+            is_member(&group.to_string())
+                || std::fs::read_dir("/proc").is_ok_and(|entries| {
+                    entries
+                        .flatten()
+                        .any(|entry| entry.file_name().to_str().is_some_and(is_member))
+                })
+        }
+
+        /// Whether the group has a process in this session that is not a zombie. Zombies
+        /// cannot be signaled here, so only the session needs a check of its own.
+        #[cfg(not(target_os = "linux"))]
+        fn group_is_alive(&self, group: libc::pid_t) -> bool {
+            group > 1
+                && unsafe { libc::kill(-group, 0) } == 0
+                && (group == self.session || unsafe { libc::getsid(group) } == self.session)
+        }
+    }
+
+    /// State, process group and session of a process.
+    #[cfg(target_os = "linux")]
+    fn process_stat(pid: &str) -> Option<(char, libc::pid_t, libc::pid_t)> {
+        if !pid.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+        // The command name may contain spaces and parentheses, but nothing after it does.
+        let name_end = stat.iter().rposition(|byte| *byte == b')')?;
+        let mut fields = std::str::from_utf8(&stat[name_end + 1..])
+            .ok()?
+            .split_ascii_whitespace();
+        let state = fields.next()?.chars().next()?;
+        let group = fields.nth(1)?.parse().ok()?;
+        let session = fields.next()?.parse().ok()?;
+        Some((state, group, session))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn process_is_alive(pid: libc::pid_t) -> bool {
+        #[cfg(target_os = "linux")]
+        return process_stat(&pid.to_string()).is_some_and(|(state, ..)| state != 'Z');
+        #[cfg(not(target_os = "linux"))]
+        return unsafe { libc::kill(pid, 0) } == 0;
+    }
+}
+
+#[cfg(unix)]
+pub(crate) use process_group::wait_for_stopped_processes_on_quit;
+
 pub(crate) fn run_pty(
     cwd: PathBuf,
     initial_size: PtySize,
@@ -305,6 +532,8 @@ pub(crate) fn run_pty(
         anyhow::bail!("working directory not found: {}", cwd.display());
     }
 
+    #[cfg(unix)]
+    let active_run = process_group::ActiveRun::begin();
     let pty_system = native_pty_system();
     let pair = pty_system.openpty(initial_size)?;
 
@@ -319,8 +548,15 @@ pub(crate) fn run_pty(
     let mut child = pair.slave.spawn_command(cmd)?;
     #[cfg(windows)]
     let terminal_job = process_job::TerminalProcessJob::attach(child.process_id());
-    let mut child_killer = child.clone_killer();
-    let mut close_killer = child.clone_killer();
+    #[cfg(unix)]
+    let process_group = Arc::new(process_group::TerminalProcessGroup::new(
+        child.process_id(),
+        pair.master.as_ref(),
+    ));
+    #[cfg(unix)]
+    let (child_killer, close_killer) = (Arc::clone(&process_group), Arc::clone(&process_group));
+    #[cfg(not(unix))]
+    let (mut child_killer, mut close_killer) = (child.clone_killer(), child.clone_killer());
     drop(pair.slave);
 
     let mut reader = pair.master.try_clone_reader()?;
@@ -332,7 +568,12 @@ pub(crate) fn run_pty(
     let reader_close_requested = Arc::clone(&close_requested);
     let reader_terminal_finished = Arc::clone(&terminal_finished);
     let reader_repaint_context = repaint_context.clone();
+    #[cfg(unix)]
+    let (tx_reader_done, rx_reader_done) = unbounded();
     let reader_handle = thread::spawn(move || {
+        // Disconnects when the thread ends.
+        #[cfg(unix)]
+        let _reader_done = tx_reader_done;
         let mut buf = [0_u8; TERMINAL_EVENT_OUTPUT_CHUNK_BYTES];
         loop {
             match reader.read(&mut buf) {
@@ -436,12 +677,20 @@ pub(crate) fn run_pty(
         }
     });
 
+    #[cfg(unix)]
+    let reader_done = process_group.wait_until_reapable(&rx_reader_done);
+    #[cfg(not(unix))]
+    let reader_done = true;
     let status = child.wait();
+    #[cfg(unix)]
+    drop(active_run);
     #[cfg(windows)]
     if let Some(terminal_job) = &terminal_job {
         terminal_job.terminate();
     }
-    let _ = reader_handle.join();
+    if reader_done {
+        let _ = reader_handle.join();
+    }
     let status = status?;
     let close_requested = close_requested.load(Ordering::SeqCst);
     let _ = send_terminal_finished_once(
@@ -1378,6 +1627,170 @@ mod tests {
         }
 
         assert!(!close_requested.load(Ordering::SeqCst));
+    }
+
+    #[cfg(unix)]
+    struct UnixRun {
+        _tx_command: crossbeam_channel::Sender<TerminalCommand>,
+        tx_close: crossbeam_channel::Sender<()>,
+        handle: thread::JoinHandle<anyhow::Result<()>>,
+        pid: libc::pid_t,
+    }
+
+    /// Runs a script that writes the pid to watch to `$PID_FILE`.
+    #[cfg(unix)]
+    fn start_unix_run(
+        name: &str,
+        script: &str,
+        close_requested: &std::sync::Arc<AtomicBool>,
+    ) -> UnixRun {
+        let pid_file =
+            std::env::temp_dir().join(format!("kuroya-terminal-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_file(&pid_file);
+        let (tx_command, rx_command) = unbounded();
+        let (tx_close, rx_close) = bounded(1);
+        let (tx_output, _) = unbounded();
+        let launch = super::TerminalLaunch::Process {
+            program: "/bin/sh".to_owned(),
+            args: vec!["-c".to_owned(), script.to_owned()],
+            env: [("PID_FILE".to_owned(), pid_file.display().to_string())].into(),
+        };
+        let close_requested = std::sync::Arc::clone(close_requested);
+        let handle = thread::spawn(move || {
+            super::run_pty(
+                std::env::temp_dir(),
+                terminal_test_pty_size(24, 80),
+                launch,
+                false,
+                rx_command,
+                rx_close,
+                close_requested,
+                tx_output,
+                None,
+            )
+        });
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let pid = loop {
+            // The newline shows that the pid was written completely.
+            if let Ok(contents) = std::fs::read_to_string(&pid_file)
+                && let Some(pid) = contents.strip_suffix('\n')
+            {
+                break pid.parse().expect("script should write a pid");
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "script should write its pid"
+            );
+            thread::sleep(std::time::Duration::from_millis(5));
+        };
+        let _ = std::fs::remove_file(&pid_file);
+        UnixRun {
+            _tx_command: tx_command,
+            tx_close,
+            handle,
+            pid,
+        }
+    }
+
+    #[cfg(unix)]
+    fn wait_for_unix_process_end(pid: libc::pid_t) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        while super::process_group::process_is_alive(pid) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "process {pid} should have been stopped"
+            );
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminal_stop_ends_process_that_ignores_hangup_and_terminate() {
+        let run = start_unix_run(
+            "ignores-signals",
+            "trap '' HUP TERM; echo $$ > \"$PID_FILE\"; while :; do sleep 1; done",
+            &Default::default(),
+        );
+
+        run.tx_close.send(()).unwrap();
+        super::wait_for_stopped_processes_on_quit();
+
+        assert!(!super::process_group::process_is_alive(run.pid));
+        run.handle.join().unwrap().expect("process should run");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminal_stop_ends_child_of_task_that_outlives_it() {
+        let run = start_unix_run(
+            "grandchild",
+            "sh -c 'trap \"\" HUP TERM; echo $$ > \"$PID_FILE\"; exec sleep 30' & wait",
+            &Default::default(),
+        );
+
+        run.tx_close.send(()).unwrap();
+
+        wait_for_unix_process_end(run.pid);
+        run.handle.join().unwrap().expect("process should run");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminal_stop_ends_foreground_job_in_its_own_process_group() {
+        let run = start_unix_run(
+            "foreground-job",
+            "set -m; sh -c 'trap \"\" HUP TERM; echo $$ > \"$PID_FILE\"; exec sleep 30'; true",
+            &Default::default(),
+        );
+        assert_eq!(unsafe { libc::getpgid(run.pid) }, run.pid);
+        assert_ne!(unsafe { libc::getsid(run.pid) }, run.pid);
+
+        run.tx_close.send(()).unwrap();
+
+        wait_for_unix_process_end(run.pid);
+        run.handle.join().unwrap().expect("process should run");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminal_natural_exit_keeps_background_process_running() {
+        let run = start_unix_run(
+            "background",
+            "trap '' HUP; sleep 30 </dev/null >/dev/null 2>&1 & echo $! > \"$PID_FILE\"",
+            &Default::default(),
+        );
+
+        run.handle.join().unwrap().expect("process should run");
+        // A close that arrives after the exit must not reach it either.
+        let _ = run.tx_close.send(());
+        thread::sleep(std::time::Duration::from_millis(200));
+
+        let alive = super::process_group::process_is_alive(run.pid);
+        unsafe { libc::kill(run.pid, libc::SIGKILL) };
+        assert!(alive);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminal_stop_leaves_process_restarted_in_same_session_alone() {
+        let script = "trap '' HUP TERM; echo $$ > \"$PID_FILE\"; exec sleep 30";
+        // A session shares its close flag between runs and clears it for each start.
+        let close_requested = std::sync::Arc::new(AtomicBool::new(false));
+        let first = start_unix_run("restart-first", script, &close_requested);
+        close_requested.store(true, Ordering::SeqCst);
+        first.tx_close.send(()).unwrap();
+        close_requested.store(false, Ordering::SeqCst);
+        let second = start_unix_run("restart-second", script, &close_requested);
+
+        wait_for_unix_process_end(first.pid);
+        first.handle.join().unwrap().expect("process should run");
+        let second_alive = super::process_group::process_is_alive(second.pid);
+        second.tx_close.send(()).unwrap();
+        wait_for_unix_process_end(second.pid);
+        second.handle.join().unwrap().expect("process should run");
+        assert!(second_alive);
     }
 
     #[cfg(windows)]
