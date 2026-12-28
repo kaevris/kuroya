@@ -13,10 +13,14 @@ use kuroya_core::TextSnapshot;
 const SAVE_TEMP_CREATE_ATTEMPTS: u32 = 32;
 static SAVE_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Saves `text` and returns the file that was written, which differs from `path`
+/// when `path` is a symlink: the link is kept and its target is replaced.
 pub(crate) async fn write_text_snapshot_atomic_async(
     path: &Path,
     text: TextSnapshot,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<PathBuf> {
+    let target = resolve_save_symlink_async(path).await?;
+    let path = target.as_path();
     validate_save_target_async(path).await?;
 
     let (temp, mut file) = create_unique_temp_file_async(path).await?;
@@ -38,7 +42,17 @@ pub(crate) async fn write_text_snapshot_atomic_async(
         let _ = tokio::fs::remove_file(&temp).await;
     }
 
-    result
+    result.map(|()| target)
+}
+
+async fn resolve_save_symlink_async(path: &Path) -> anyhow::Result<PathBuf> {
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(metadata) if metadata.file_type().is_symlink() => tokio::fs::canonicalize(path)
+            .await
+            .map(crate::native_paths::normalize_native_path)
+            .with_context(|| format!("failed to follow save symlink {}", path.display())),
+        _ => Ok(path.to_path_buf()),
+    }
 }
 
 pub(crate) fn write_text_atomic(path: &Path, text: &str) -> anyhow::Result<()> {
@@ -346,6 +360,8 @@ mod tests {
         ensure_target_allows_atomic_replace_async, temporary_path_with_unique,
         validate_save_target,
     };
+    #[cfg(unix)]
+    use kuroya_core::TextBuffer;
     use std::{
         fs,
         io::Write,
@@ -460,6 +476,47 @@ mod tests {
         assert!(error.contains(&path.display().to_string()));
 
         remove_root(&path);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn async_save_writes_through_a_symlink_and_keeps_the_link() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let link = temp_file("symlink-save");
+        let root = link.parent().unwrap().to_path_buf();
+        let target = root.join("dotfiles").join("real.rs");
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(&target, b"old").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        symlink("dotfiles/real.rs", &link).unwrap();
+        let buffer = TextBuffer::from_text(1, None, "new".to_owned());
+
+        let written = super::write_text_snapshot_atomic_async(&link, buffer.text_snapshot())
+            .await
+            .unwrap();
+
+        assert_eq!(written, target.canonicalize().unwrap());
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        fs::remove_file(&target).unwrap();
+        let error = super::write_text_snapshot_atomic_async(&link, buffer.text_snapshot())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("failed to follow save symlink"));
+
+        remove_root(&link);
     }
 
     #[cfg(unix)]
