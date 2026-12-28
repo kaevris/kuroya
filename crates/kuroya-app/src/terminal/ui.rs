@@ -40,7 +40,10 @@ pub(super) use colors::{
 };
 use cursor::{draw_terminal_cursor, terminal_cursor_visible};
 pub(crate) use input::terminal_key_input;
-use input::{terminal_copy_shortcut, terminal_scroll_key_delta, wheel_scroll_rows};
+use input::{
+    terminal_application_cursor_input, terminal_clipboard_event_input, terminal_copy_shortcut,
+    terminal_scroll_key_delta, wheel_scroll_rows,
+};
 #[cfg(not(test))]
 use labels::terminal_tab_icon_kind;
 #[cfg(test)]
@@ -1195,6 +1198,22 @@ impl TerminalPane {
                 Event::Paste(text) if !text.is_empty() => {
                     self.paste_text(index, text);
                 }
+                event @ (Event::Copy | Event::Cut) if !paste_only => {
+                    let modifiers = ui.input(|input| input.modifiers);
+                    let copies_selection = cfg!(windows) && self.has_selection_for_session(index);
+                    if let Some(input) =
+                        terminal_clipboard_event_input(&event, modifiers, copies_selection)
+                    {
+                        self.set_active_session(index);
+                        self.send_input(input);
+                    } else if event == Event::Copy
+                        && self.copy_terminal_text(ui, index)
+                        && copies_selection
+                        && !modifiers.shift
+                    {
+                        self.clear_terminal_input_selection_state();
+                    }
+                }
                 Event::Key {
                     key,
                     pressed: true,
@@ -1205,7 +1224,14 @@ impl TerminalPane {
                         self.copy_terminal_text(ui, index);
                     } else if let Some(delta) = terminal_scroll_key_delta(key, modifiers) {
                         self.scroll_terminal(index, delta);
-                    } else if let Some(input) = terminal_key_input(key, modifiers) {
+                    } else if let Some(mut input) = terminal_key_input(key, modifiers) {
+                        if self
+                            .sessions
+                            .get(index)
+                            .is_some_and(|session| session.parser.screen().application_cursor())
+                        {
+                            input = terminal_application_cursor_input(input);
+                        }
                         self.set_active_session(index);
                         self.send_input(input);
                     }

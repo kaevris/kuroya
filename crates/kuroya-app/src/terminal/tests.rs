@@ -1249,6 +1249,37 @@ fn terminal_text_range_selection_copies_visible_text() {
 }
 
 #[test]
+fn terminal_text_range_selection_keeps_gaps_wrapped_lines_and_combining_marks() {
+    for (cols, output, end_row, expected) in [
+        (20, "a\tb", 0, "a       b"),
+        (20, "\tmodified", 0, "        modified"),
+        (10, "abcdefghijklm\r\nnext", 2, "abcdefghijklm\nnext"),
+        (10, "abcdefghi jk", 1, "abcdefghi jk"),
+        (20, "e\u{301}x", 0, "e\u{301}x"),
+        (20, "\u{65e5}\u{672c}x", 0, "\u{65e5}\u{672c}x"),
+    ] {
+        let size = PtySize {
+            rows: 4,
+            cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        };
+        let mut pane = pane_with_session(session_with_output(6, size, output.as_bytes()), size);
+
+        let text = pane.select_text_range_for_session(
+            0,
+            super::TerminalCellPosition { row: 0, col: 0 },
+            super::TerminalCellPosition {
+                row: end_row,
+                col: cols - 1,
+            },
+        );
+
+        assert_eq!(text.as_deref(), Some(expected));
+    }
+}
+
+#[test]
 fn terminal_input_returns_scrolled_session_to_bottom() {
     let size = PtySize {
         rows: 3,
@@ -1359,6 +1390,59 @@ fn terminal_mouse_wheel_sends_cursor_keys_on_alternate_screen_without_mouse_trac
 }
 
 #[test]
+fn terminal_wheel_and_alt_click_respect_application_cursor_mode() {
+    let size = test_terminal_size();
+    let (mut pane, rx_command) = pane_with_command_session(size);
+    pane.sessions[0].parser.process(b"\x1b[?1049h\x1b[?1h");
+
+    assert!(pane.send_terminal_wheel_input(0, None, 2, Modifiers::NONE));
+    pane.send_alt_click_cursor_input(0, super::TerminalCellPosition { row: 0, col: 3 });
+
+    assert_eq!(
+        recv_inputs(&rx_command),
+        ["\x1bOA".repeat(2), "\x1bOC".repeat(3)]
+    );
+}
+
+#[test]
+fn terminal_ui_forwards_clipboard_control_keys_and_application_cursor_keys() {
+    let size = test_terminal_size();
+    let (mut pane, rx_command) = pane_with_command_session(size);
+    pane.focus_input_on_show = true;
+    pane.sessions[0].parser.process(b"\x1b[?1h");
+    let mut command_bus = kuroya_core::CommandBus::default();
+    let ctx = egui::Context::default();
+    let arrow_up = Event::Key {
+        key: egui::Key::ArrowUp,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+
+    for (events, modifiers) in [
+        (Vec::new(), Modifiers::NONE),
+        (vec![Event::Copy, Event::Cut], Modifiers::CTRL),
+        (vec![arrow_up], Modifiers::NONE),
+    ] {
+        let input = RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                vec2(800.0, 260.0),
+            )),
+            modifiers,
+            events,
+            ..RawInput::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| pane.ui(ui, &mut command_bus));
+        });
+    }
+
+    assert_eq!(recv_inputs(&rx_command), ["\x03", "\x18", "\x1bOA"]);
+}
+
+#[test]
 fn terminal_fullscreen_toggles_and_focuses_input() {
     let mut pane = TerminalPane::new(
         PathBuf::from("workspace"),
@@ -1382,6 +1466,15 @@ fn recv_resize(rx: &Receiver<TerminalCommand>) -> PtySize {
         TerminalCommand::Resize(size) => size,
         TerminalCommand::Input(_) | TerminalCommand::Close => panic!("expected resize command"),
     }
+}
+
+fn recv_inputs(rx: &Receiver<TerminalCommand>) -> Vec<String> {
+    rx.try_iter()
+        .filter_map(|command| match command {
+            TerminalCommand::Input(input) => Some(input),
+            TerminalCommand::Resize(_) | TerminalCommand::Close => None,
+        })
+        .collect()
 }
 
 fn pane_with_command_session(size: PtySize) -> (TerminalPane, Receiver<TerminalCommand>) {
