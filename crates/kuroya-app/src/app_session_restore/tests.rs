@@ -24,7 +24,7 @@ use std::{
     collections::HashMap,
     env, fs,
     path::{Path, PathBuf},
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::runtime::Runtime;
 
@@ -426,6 +426,87 @@ fn restore_session_notifies_lsp_for_recovered_dirty_disk_buffers() {
             .iter()
             .any(|entry| entry.method == "textDocument/didOpen")
     );
+
+    drop(app);
+    remove_dir_all_retry(&root);
+}
+
+#[test]
+fn restore_session_flags_recovered_files_modified_after_the_session_was_saved() {
+    let root = temp_root("restore-disk-changed");
+    let changed = root.join("src").join("changed.rs");
+    let unchanged = root.join("src").join("unchanged.rs");
+    fs::create_dir_all(changed.parent().unwrap()).unwrap();
+    fs::write(&changed, b"new disk text\n").unwrap();
+    fs::write(&unchanged, b"old disk text\n").unwrap();
+    let session_file = session_path(&root);
+    fs::create_dir_all(session_file.parent().unwrap()).unwrap();
+    fs::write(&session_file, b"{}").unwrap();
+
+    let saved_at = SystemTime::now() - Duration::from_secs(60);
+    set_modified(&unchanged, saved_at - Duration::from_secs(10));
+    set_modified(&session_file, saved_at);
+    set_modified(&changed, saved_at + Duration::from_secs(10));
+
+    let mut app = app_for_test(root.clone());
+    app.restore_session(PersistedSession {
+        workspace_root: root.clone(),
+        recovery: [&changed, &unchanged]
+            .into_iter()
+            .map(|path| RecoveredBuffer {
+                path: Some(path.clone()),
+                display_name: "recovered.rs".to_owned(),
+                text: "unsaved edit\n".to_owned(),
+            })
+            .collect(),
+        recent_projects: Vec::new(),
+        ..PersistedSession::default()
+    });
+
+    let buffer_id = |path: &Path| {
+        app.buffers
+            .iter()
+            .find(|buffer| buffer.path().is_some_and(|candidate| candidate == path))
+            .map(TextBuffer::id)
+            .expect("recovered buffer")
+    };
+    let changed_id = buffer_id(&changed);
+    let unchanged_id = buffer_id(&unchanged);
+    assert!(app.buffer_changed_on_disk(changed_id));
+    assert!(!app.buffer_changed_on_disk(unchanged_id));
+
+    app.spawn_save(changed_id);
+
+    assert_eq!(app.save_conflict_buffer, Some(changed_id));
+    assert!(!app.in_flight_saves.contains(&changed_id));
+    assert_eq!(fs::read(&changed).unwrap(), b"new disk text\n");
+
+    drop(app);
+    let _ = fs::remove_dir_all(session_file.parent().unwrap());
+    remove_dir_all_retry(&root);
+}
+
+#[test]
+fn restore_session_does_not_flag_recovered_files_without_a_session_file() {
+    let root = temp_root("restore-disk-unknown");
+    let source = root.join("src").join("main.rs");
+    fs::create_dir_all(source.parent().unwrap()).unwrap();
+    fs::write(&source, b"disk text\n").unwrap();
+
+    let mut app = app_for_test(root.clone());
+    app.restore_session(PersistedSession {
+        workspace_root: root.clone(),
+        recovery: vec![RecoveredBuffer {
+            path: Some(source),
+            display_name: "main.rs".to_owned(),
+            text: "unsaved edit\n".to_owned(),
+        }],
+        recent_projects: Vec::new(),
+        ..PersistedSession::default()
+    });
+
+    assert_eq!(app.buffers.len(), 1);
+    assert_eq!(app.changed_on_disk_buffer_count(), 0);
 
     drop(app);
     remove_dir_all_retry(&root);
@@ -1938,6 +2019,14 @@ fn temp_root(name: &str) -> PathBuf {
         "kuroya-restore-{name}-{}-{nanos}",
         std::process::id()
     ))
+}
+
+fn set_modified(path: &Path, modified: SystemTime) {
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .and_then(|file| file.set_modified(modified))
+        .expect("set modified time");
 }
 
 fn remove_dir_all_retry(path: &Path) {
