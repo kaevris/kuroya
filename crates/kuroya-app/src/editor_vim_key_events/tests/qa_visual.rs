@@ -312,6 +312,19 @@ fn qa_linewise_r_replaces_chars_keeping_newlines() {
 }
 
 #[test]
+fn qa_linewise_r_keeps_crlf_line_endings() {
+    let mut vm = Vm::new(9150, "abc\r\ndef\r\nghi");
+    vm.keys(&[
+        (Key::V, SHIFT),
+        (Key::J, NONE),
+        (Key::R, NONE),
+        (Key::Minus, NONE),
+    ]);
+
+    assert_eq!(vm.buffer.text(), "---\r\n---\r\nghi");
+}
+
+#[test]
 fn qa_linewise_c_deletes_the_lines_and_enters_insert() {
     let mut vm = Vm::new(9113, "one\ntwo\nthree\n");
     vm.set_cursor(1, 0);
@@ -349,6 +362,19 @@ fn qa_visual_g_joins_lines_without_spaces() {
         vm.buffer.text()
     );
     assert!(vm.pending.is_none(), "actual {:?}", vm.pending);
+}
+
+#[test]
+fn qa_visual_g_joins_crlf_lines_without_spaces() {
+    let mut vm = Vm::new(9151, "abc\r\ndef\r\n");
+    vm.keys(&[
+        (Key::V, NONE),
+        (Key::J, NONE),
+        (Key::G, NONE),
+        (Key::J, SHIFT),
+    ]);
+
+    assert_eq!(vm.buffer.text(), "abcdef\r\n");
 }
 
 #[test]

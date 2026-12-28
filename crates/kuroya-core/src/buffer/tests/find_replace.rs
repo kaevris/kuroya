@@ -386,3 +386,30 @@ fn find_match_ranges_map_to_cursor_lines() {
         vec![1, 2]
     );
 }
+
+#[test]
+fn regex_replace_dot_keeps_crlf_line_endings() {
+    let mut buffer = TextBuffer::from_text(1, None, "a // x\r\nb // y\r\n".to_owned());
+
+    let replaced = buffer
+        .replace_all_regex_matches(r"//.*", "", true, false, None, 8)
+        .unwrap();
+
+    assert_eq!(replaced, 2);
+    assert_eq!(buffer.text(), "a \r\nb \r\n");
+}
+
+#[test]
+fn regex_anchors_match_at_every_line() {
+    for (text, query, expected) in [
+        ("let a;\nlet b;\n", r";$", vec![5..6, 12..13]),
+        ("let a;\r\nlet b;\r\n", r";$", vec![5..6, 13..14]),
+        ("a\n  foo\nb\n  foo", r"^\s+foo", vec![2..7, 10..15]),
+    ] {
+        let buffer = TextBuffer::from_text(1, None, text.to_owned());
+        let matches = buffer
+            .find_regex_matches_with_options(query, 8, true, false)
+            .unwrap();
+        assert_eq!(matches, expected, "{query} in {text:?}");
+    }
+}

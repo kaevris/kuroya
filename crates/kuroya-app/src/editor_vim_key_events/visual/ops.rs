@@ -277,10 +277,11 @@ pub(in crate::editor_vim_key_events) fn vim_join_visual_character_lines_without_
     let mut join_cursor = None;
     for line in start_line..join_end_line {
         let newline = buffer.line_content_end_char(line);
-        if buffer.char_at(newline) == Some('\n') {
+        let next_line_start = buffer.line_column_to_char(line + 1, 0);
+        if newline < next_line_start {
             join_cursor.get_or_insert(newline);
             edits.push(TextEdit {
-                range: newline..newline + 1,
+                range: newline..next_line_start,
                 inserted: String::new(),
             });
         }
@@ -306,8 +307,10 @@ fn vim_replace_visual_range(
             .snap_forward_to_grapheme_boundary(cluster_start + 1)
             .min(range.end);
 
-        if buffer.char_at(cluster_start) == Some('\n') {
-            inserted.push('\n');
+        if matches!(buffer.char_at(cluster_start), Some('\r' | '\n')) {
+            // A CRLF line ending is a single cluster that starts at the '\r'.
+            let line_ending = buffer.text_range(cluster_start..cluster_end);
+            inserted.push_str(&line_ending.unwrap_or_default());
         } else {
             inserted.push(replacement);
         }

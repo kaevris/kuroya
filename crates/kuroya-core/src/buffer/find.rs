@@ -613,6 +613,8 @@ pub(super) fn find_regex(query: &str, case_sensitive: bool) -> Result<Regex, reg
 
     let regex = RegexBuilder::new(query)
         .case_insensitive(!case_sensitive)
+        .multi_line(true)
+        .crlf(true)
         .build()?;
     find_regex_memo_store(query, case_sensitive, regex.clone());
     Ok(regex)

@@ -171,7 +171,7 @@ impl TextBuffer {
                 let region_range = self.line_block_char_range(previous_line..block.end);
                 let previous = self.line_content_text(previous_line);
                 let moved = self.line_content_texts(block.clone());
-                let trailing_newline = self.range_ends_with_newline(region_range.clone());
+                let trailing_newline = self.line_ends_with_newline(block.end - 1);
                 let mut replacement_lines = moved;
                 replacement_lines.push(previous);
                 LineMoveEdit {
@@ -209,7 +209,7 @@ impl TextBuffer {
                 let region_range = self.line_block_char_range(block.start..next_line + 1);
                 let next = self.line_content_text(next_line);
                 let moved = self.line_content_texts(block.clone());
-                let trailing_newline = self.range_ends_with_newline(region_range.clone());
+                let trailing_newline = self.line_ends_with_newline(next_line);
                 let mut replacement_lines = Vec::with_capacity(moved.len() + 1);
                 replacement_lines.push(next);
                 replacement_lines.extend(moved);
@@ -321,17 +321,31 @@ impl TextBuffer {
         }
         .min(self.len_lines().saturating_sub(1));
 
+        // The separator depends on the last line with text, so words on both sides
+        // of a blank line stay apart.
+        let mut left_line = block.start;
+        let mut previous_end = 0;
         (block.start..last_join_line)
             .filter_map(|line| {
                 let next_line = line + 1;
-                let start = self.line_trimmed_content_end_char(line);
+                if self.line_last_non_whitespace_char(line).is_some() {
+                    left_line = line;
+                }
+                let start = self.line_trimmed_content_end_char(line).max(previous_end);
                 let end = self.line_first_non_whitespace_char(next_line);
+                previous_end = end;
                 (start < end).then_some(TextEdit {
                     range: start..end,
-                    inserted: self.join_line_separator(line, next_line).to_owned(),
+                    inserted: self.join_line_separator(left_line, next_line).to_owned(),
                 })
             })
             .collect()
+    }
+
+    /// Whether `line` itself ends with a line break. The empty line after the last
+    /// line break of a file does not.
+    fn line_ends_with_newline(&self, line: usize) -> bool {
+        self.range_ends_with_newline(self.line_block_char_range(line..line + 1))
     }
 
     fn line_break_start_before(&self, char_idx: usize) -> Option<usize> {
