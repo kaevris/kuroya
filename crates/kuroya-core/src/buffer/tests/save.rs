@@ -69,3 +69,29 @@ fn lone_trailing_cr_counts_as_final_newline_on_save() {
     assert!(!buffer.apply_save_cleanup(false, true, false));
     assert_eq!(buffer.text(), "hello\r");
 }
+
+#[test]
+fn inserted_text_keeps_the_line_endings_of_the_buffer() {
+    let mut crlf = TextBuffer::from_text(1, None, "a\r\nb\r\n".to_owned());
+    crlf.set_single_cursor(0);
+    crlf.insert_at_cursors("one\ntwo\r\n");
+    assert_eq!(crlf.text(), "one\r\ntwo\r\na\r\nb\r\n");
+    assert_eq!(crlf.cursor_position().line, 2);
+    assert!(crlf.insert_texts_at_cursors(vec!["x\ny".to_owned()]));
+    assert_eq!(crlf.text(), "one\r\ntwo\r\nx\r\nya\r\nb\r\n");
+    assert_eq!(crlf.cursor_position().line, 3);
+    assert_eq!(crlf.cursor_position().column, 1);
+    assert!(crlf.undo());
+    assert!(crlf.undo());
+    assert_eq!(crlf.text(), "a\r\nb\r\n");
+
+    let mut lf = TextBuffer::from_text(1, None, "a\nb\n".to_owned());
+    lf.set_single_cursor(0);
+    lf.insert_at_cursors("one\r\ntwo\n");
+    assert_eq!(lf.text(), "one\ntwo\na\nb\n");
+
+    let mut single_line = TextBuffer::from_text(1, None, "a".to_owned());
+    single_line.set_single_cursor(0);
+    single_line.insert_at_cursors("one\r\ntwo");
+    assert_eq!(single_line.text(), "one\r\ntwoa");
+}

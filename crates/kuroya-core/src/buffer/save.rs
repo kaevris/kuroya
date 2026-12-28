@@ -1,6 +1,6 @@
 use super::text::rope_slice_text;
 use super::{TextBuffer, TextEdit};
-use std::cmp::Ordering;
+use std::{borrow::Cow, cmp::Ordering};
 
 impl TextBuffer {
     pub fn apply_save_cleanup(
@@ -75,7 +75,26 @@ impl TextBuffer {
         cleaned
     }
 
+    /// Rewrites the line breaks in `text` to the kind this buffer already uses,
+    /// so inserted text does not leave the file with mixed line endings.
+    pub fn with_buffer_line_endings<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        if !text.contains('\n') {
+            return Cow::Borrowed(text);
+        }
+        match self.existing_line_ending() {
+            Some("\r\n") if has_bare_line_feed(text) => {
+                Cow::Owned(text.replace("\r\n", "\n").replace('\n', "\r\n"))
+            }
+            Some("\n") if text.contains("\r\n") => Cow::Owned(text.replace("\r\n", "\n")),
+            _ => Cow::Borrowed(text),
+        }
+    }
+
     pub(super) fn preferred_line_ending(&self) -> &'static str {
+        self.existing_line_ending().unwrap_or("\n")
+    }
+
+    fn existing_line_ending(&self) -> Option<&'static str> {
         let mut crlf_count = 0usize;
         let mut lf_count = 0usize;
         let mut previous_was_cr = false;
@@ -98,8 +117,16 @@ impl TextBuffer {
                 previous_was_cr = ch == '\r';
             }
         }
-        dominant_line_ending(crlf_count, lf_count, first_line_ending)
+        first_line_ending.map(|first| dominant_line_ending(crlf_count, lf_count, Some(first)))
     }
+}
+
+fn has_bare_line_feed(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes
+        .iter()
+        .enumerate()
+        .any(|(index, byte)| *byte == b'\n' && (index == 0 || bytes[index - 1] != b'\r'))
 }
 
 fn dominant_line_ending(

@@ -28,6 +28,7 @@ fn line_move_position_transform_handles_extreme_local_starts() {
         block: 0..1,
         moved_block_local_start: usize::MAX,
         replacement_lines: vec!["a".to_owned()],
+        line_ending: "\n",
         trailing_newline: true,
     };
 

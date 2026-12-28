@@ -384,6 +384,7 @@ impl TextBuffer {
             .copied()
             .zip(texts)
             .map(|(selection, text)| {
+                let text = self.with_buffer_line_endings(&text).into_owned();
                 let cursor_offset = text.chars().count();
                 CursorEdit {
                     edit: TextEdit {
@@ -616,12 +617,13 @@ impl TextBuffer {
         if text.is_empty() {
             return false;
         }
+        let text = self.with_buffer_line_endings(text);
         let edits = self
             .selections
             .iter()
             .map(|selection| TextEdit {
                 range: selection.range(),
-                inserted: text.to_owned(),
+                inserted: text.clone().into_owned(),
             })
             .collect();
         self.apply_typing_transaction(edits)

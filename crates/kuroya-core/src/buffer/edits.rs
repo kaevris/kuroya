@@ -413,6 +413,7 @@ pub(super) fn transform_line_move_position(
                 &line_move.replacement_lines,
                 target_local_line,
                 column,
+                line_move.line_ending,
                 line_move.trailing_newline,
             );
             return apply_delta(
@@ -435,51 +436,60 @@ pub(super) fn transform_line_move_position(
     transform_position_after_edits(position, edits, false)
 }
 
-pub(super) fn join_line_contents(lines: &[String], trailing_newline: bool) -> String {
-    let byte_len = lines.iter().map(String::len).sum::<usize>()
-        + lines.len().saturating_sub(1)
-        + usize::from(trailing_newline);
+pub(super) fn join_line_contents(
+    lines: &[String],
+    line_ending: &str,
+    trailing_newline: bool,
+) -> String {
+    let line_ending_count = lines.len().saturating_sub(1) + usize::from(trailing_newline);
+    let byte_len =
+        lines.iter().map(String::len).sum::<usize>() + line_ending_count * line_ending.len();
     let mut text = String::with_capacity(byte_len);
     for (idx, line) in lines.iter().enumerate() {
         if idx > 0 {
-            text.push('\n');
+            text.push_str(line_ending);
         }
         text.push_str(line);
     }
     if trailing_newline {
-        text.push('\n');
+        text.push_str(line_ending);
     }
     text
 }
 
-pub(super) fn joined_line_char_count(lines: &[String], trailing_newline: bool) -> usize {
+pub(super) fn joined_line_char_count(
+    lines: &[String],
+    line_ending: &str,
+    trailing_newline: bool,
+) -> usize {
+    let line_ending_count = lines.len().saturating_sub(1) + usize::from(trailing_newline);
     lines
         .iter()
         .fold(0usize, |count, line| {
             count.saturating_add(line.chars().count())
         })
-        .saturating_add(lines.len().saturating_sub(1))
-        .saturating_add(usize::from(trailing_newline))
+        .saturating_add(line_ending_count * line_ending.len())
 }
 
 pub(super) fn joined_line_char_offset(
     lines: &[String],
     line_idx: usize,
     column: usize,
+    line_ending: &str,
     trailing_newline: bool,
 ) -> usize {
     if lines.is_empty() {
         return 0;
     }
     if line_idx >= lines.len() {
-        return joined_line_char_count(lines, trailing_newline);
+        return joined_line_char_count(lines, line_ending, trailing_newline);
     }
 
     let mut offset = 0usize;
     for line in lines.iter().take(line_idx) {
         offset = offset
             .saturating_add(line.chars().count())
-            .saturating_add(1);
+            .saturating_add(line_ending.len());
     }
     offset.saturating_add(column.min(lines[line_idx].chars().count()))
 }

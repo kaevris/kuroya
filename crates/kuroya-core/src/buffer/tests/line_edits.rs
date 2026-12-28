@@ -399,3 +399,26 @@ fn line_move_boundaries_are_noops() {
     assert!(!buffer.move_lines_down());
     assert_eq!(buffer.text(), "alpha\nbeta");
 }
+
+#[test]
+fn moving_and_duplicating_lines_keeps_crlf_line_endings() {
+    let text = "alpha\r\nbeta\r\ngamma";
+    let mut buffer = TextBuffer::from_text(1, None, text.to_owned());
+    buffer.set_single_cursor(buffer.line_column_to_char(1, 2));
+
+    assert!(buffer.move_lines_up());
+    assert_eq!(buffer.text(), "beta\r\nalpha\r\ngamma");
+    assert_eq!(buffer.cursor_position().line, 0);
+    assert_eq!(buffer.cursor_position().column, 2);
+
+    assert!(buffer.move_lines_down());
+    assert!(buffer.move_lines_down());
+    assert_eq!(buffer.text(), "alpha\r\ngamma\r\nbeta");
+    assert_eq!(buffer.cursor_position().line, 2);
+    assert_eq!(buffer.cursor_position().column, 2);
+
+    assert!(buffer.duplicate_lines());
+    assert_eq!(buffer.text(), "alpha\r\ngamma\r\nbeta\r\nbeta");
+    assert_eq!(buffer.cursor_position().line, 3);
+    assert_eq!(buffer.cursor_position().column, 2);
+}
