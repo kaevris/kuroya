@@ -84,6 +84,10 @@ impl KuroyaApp {
 
     fn apply_theme_preset(&mut self, theme: ThemeSettings, keep_picker_open: bool) {
         self.settings.theme = theme;
+        // An open settings panel would otherwise write the previous theme back on apply.
+        self.settings_panel_draft.theme = self.settings.theme.clone();
+        self.settings_panel_draft.active_custom_theme_path =
+            self.settings.active_custom_theme_path.clone();
         self.theme_picker_selected = self.selected_theme_picker_index();
         self.theme_dirty = true;
         self.theme_picker_open = keep_picker_open;

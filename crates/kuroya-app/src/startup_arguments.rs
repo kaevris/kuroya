@@ -1,4 +1,8 @@
-use std::{ffi::OsString, fs, path::PathBuf};
+use std::{
+    ffi::OsString,
+    fs,
+    path::{Component, PathBuf},
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum StartupTarget {
@@ -8,6 +12,19 @@ pub(crate) enum StartupTarget {
 
 pub(crate) fn resolve_startup_target() -> Option<StartupTarget> {
     startup_target_from_arguments(std::env::args_os().skip(1))
+}
+
+/// Resolves a path like `.` or `src/main.rs` against the current directory.
+///
+/// Recent projects and trusted folders are saved by path, so a relative one
+/// would mean a different folder the next time.
+fn absolute_startup_path(path: PathBuf) -> PathBuf {
+    if path.components().any(|part| part == Component::ParentDir)
+        && let Ok(path) = fs::canonicalize(&path)
+    {
+        return crate::native_paths::normalize_native_path(path);
+    }
+    std::path::absolute(&path).unwrap_or(path)
 }
 
 fn startup_file_from_arguments(arguments: impl IntoIterator<Item = OsString>) -> Option<PathBuf> {
@@ -21,6 +38,7 @@ fn startup_target_from_arguments(
     arguments: impl IntoIterator<Item = OsString>,
 ) -> Option<StartupTarget> {
     startup_file_from_arguments(arguments).map(|path| {
+        let path = absolute_startup_path(path);
         if fs::metadata(&path)
             .map(|metadata| metadata.is_dir())
             .unwrap_or(false)
@@ -38,7 +56,7 @@ mod tests {
     use std::{
         ffi::OsString,
         fs,
-        path::PathBuf,
+        path::{Component, PathBuf},
         time::{SystemTime, UNIX_EPOCH},
     };
 
@@ -97,6 +115,27 @@ mod tests {
         assert_eq!(target, Some(StartupTarget::File(file)));
 
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn startup_target_makes_relative_paths_absolute() {
+        let current = std::env::current_dir().unwrap();
+        let folder = |argument: &str| startup_target_from_arguments([OsString::from(argument)]);
+
+        assert_eq!(folder("."), Some(StartupTarget::Folder(current.clone())));
+        assert_eq!(
+            folder("src"),
+            Some(StartupTarget::Folder(current.join("src")))
+        );
+        assert_eq!(
+            startup_target_from_arguments([OsString::from("missing.rs")]),
+            Some(StartupTarget::File(current.join("missing.rs")))
+        );
+        let Some(StartupTarget::Folder(parent)) = folder("src/..") else {
+            panic!("the parent of src should be a folder");
+        };
+        assert!(parent.is_absolute());
+        assert!(parent.components().all(|part| part != Component::ParentDir));
     }
 
     #[test]

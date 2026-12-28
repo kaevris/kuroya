@@ -39,6 +39,8 @@ impl KuroyaApp {
                 continue;
             };
 
+            // Language servers know the buffer by its old path, so close that first.
+            self.notify_lsp_close(id);
             self.buffers[index].set_path(updated_path);
             self.diagnostics.replace(old_diagnostic_path, Vec::new());
             self.diff_cache.remove(&id);
@@ -88,10 +90,15 @@ impl KuroyaApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{app_startup_context::AppStartupContext, terminal::TerminalPane};
+    use crate::{
+        app_startup_context::AppStartupContext,
+        lsp_client::{LspClientCommand, LspClientHandle},
+        lsp_runtime::lsp_client_key,
+        terminal::TerminalPane,
+    };
     use kuroya_core::{EditorSettings, Workspace};
     use std::{path::PathBuf, time::Instant};
-    use tokio::runtime::Runtime;
+    use tokio::{runtime::Runtime, sync::mpsc};
 
     #[test]
     fn retarget_explorer_open_buffers_preserves_dirty_external_change_marker() {
@@ -137,6 +144,53 @@ mod tests {
         assert_eq!(app.buffer(7).and_then(TextBuffer::path), Some(&new_path));
         assert!(!app.buffer_changed_on_disk(7));
         assert_eq!(app.external_change_generation, generation + 1);
+    }
+
+    #[test]
+    fn retarget_explorer_open_buffers_closes_old_path_on_language_server() {
+        let root = PathBuf::from("workspace");
+        let old_path = root.join("src/main.rs");
+        let new_path = root.join("src/lib.rs");
+        let mut app = app_for_test(root);
+        app.buffers.push(TextBuffer::from_text(
+            7,
+            Some(old_path.clone()),
+            "fn main() {}\n".to_owned(),
+        ));
+        let configs = app.settings.lsp_server_configs();
+        let key = lsp_client_key(
+            configs
+                .iter()
+                .find(|config| config.language == "rust")
+                .expect("default rust config"),
+            &configs,
+        );
+        let (tx, mut rx) = mpsc::channel(64);
+        app.lsp_clients
+            .insert(key, LspClientHandle::from_sender_for_test(tx, 1));
+        app.notify_lsp_open(7);
+
+        assert_eq!(
+            app.retarget_explorer_open_buffers(&old_path, &new_path, ExplorerEntryKind::File),
+            1
+        );
+
+        let mut documents = Vec::new();
+        while let Ok(command) = rx.try_recv() {
+            match command {
+                LspClientCommand::DidOpen { path, .. } => documents.push(("open", path)),
+                LspClientCommand::DidClose { path } => documents.push(("close", path)),
+                _ => {}
+            }
+        }
+        assert_eq!(
+            documents,
+            vec![
+                ("open", old_path.clone()),
+                ("close", old_path),
+                ("open", new_path),
+            ]
+        );
     }
 
     #[test]
