@@ -493,6 +493,45 @@ fn delete_branch_removes_non_current_local_branch() {
 }
 
 #[test]
+fn delete_branch_keeps_branch_with_unmerged_commits() {
+    let root = canonical_test_temp_dir().join(format!(
+        "kuroya-delete-unmerged-branch-{}-{}",
+        std::process::id(),
+        unique_suffix()
+    ));
+    fs::create_dir_all(&root).unwrap();
+    let repo = Repository::init(&root).unwrap();
+    configure_identity(&repo);
+    fs::write(root.join("tracked.txt"), "tracked\n").unwrap();
+    commit_all(&repo, "initial");
+    let current = repo.head().unwrap().shorthand().unwrap().to_owned();
+    let head = repo.head().unwrap().peel_to_commit().unwrap();
+    repo.branch("feature/search", &head, false).unwrap();
+    checkout_branch(&repo, "feature/search");
+    fs::write(root.join("tracked.txt"), "feature work\n").unwrap();
+    let work = commit_all_with_head_parent(&repo, "feature work");
+    checkout_branch(&repo, &current);
+
+    let error = delete_branch(&root, "feature/search").unwrap_err();
+
+    assert!(error.to_string().contains("on no other branch or tag"));
+    let branch = repo
+        .find_branch("feature/search", BranchType::Local)
+        .unwrap();
+    assert_eq!(branch.get().target(), Some(work));
+
+    repo.reference("refs/remotes/origin/feature/search", work, false, "push")
+        .unwrap();
+    delete_branch(&root, "feature/search").unwrap();
+    assert!(
+        repo.find_branch("feature/search", BranchType::Local)
+            .is_err()
+    );
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn delete_branch_rejects_current_branch() {
     let root = canonical_test_temp_dir().join(format!(
         "kuroya-delete-current-branch-{}-{}",

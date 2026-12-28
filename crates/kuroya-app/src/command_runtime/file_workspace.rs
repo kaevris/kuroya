@@ -167,15 +167,15 @@ pub(super) fn run_file_workspace_command(app: &mut KuroyaApp, command: Command) 
             None
         }
         Command::ApplyGitStash(index) => {
-            app.apply_git_stash(index);
+            app.apply_git_stash(index, app.listed_git_stash_oid(index));
             None
         }
         Command::PopGitStash(index) => {
-            app.pop_git_stash(index);
+            app.pop_git_stash(index, app.listed_git_stash_oid(index));
             None
         }
         Command::DropGitStash(index) => {
-            app.drop_git_stash(index);
+            app.drop_git_stash(index, app.listed_git_stash_oid(index));
             None
         }
         Command::OpenWorkspace(path) => {

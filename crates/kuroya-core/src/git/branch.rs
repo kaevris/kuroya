@@ -327,10 +327,40 @@ pub fn delete_branch(workspace_root: &Path, name: &str) -> anyhow::Result<()> {
     let mut branch = repo
         .find_branch(name, BranchType::Local)
         .with_context(|| format!("could not find local branch {name}"))?;
+    if branch_has_unmerged_commits(&repo, &branch)? {
+        return Err(anyhow!(
+            "it has commits that are on no other branch or tag; merge or push them first, or delete it with git branch -D"
+        ));
+    }
     branch
         .delete()
         .with_context(|| format!("could not delete local branch {name}"))?;
     Ok(())
+}
+
+fn branch_has_unmerged_commits(
+    repo: &Repository,
+    branch: &git2::Branch<'_>,
+) -> anyhow::Result<bool> {
+    let Some(tip) = branch.get().target() else {
+        return Ok(false);
+    };
+    let mut walk = repo.revwalk()?;
+    for other in repo.branches(None)? {
+        let (other, _) = other?;
+        if other.get().name_bytes() == branch.get().name_bytes() {
+            continue;
+        }
+        if let Ok(commit) = other.get().peel_to_commit() {
+            walk.hide(commit.id())?;
+        }
+    }
+    if let Some(head) = repo.head().ok().and_then(|head| head.target()) {
+        walk.hide(head)?;
+    }
+    let _ = walk.hide_glob("refs/tags/*");
+    walk.push(tip)?;
+    Ok(walk.next().transpose()?.is_some())
 }
 
 pub fn rename_branch(workspace_root: &Path, old_name: &str, new_name: &str) -> anyhow::Result<()> {

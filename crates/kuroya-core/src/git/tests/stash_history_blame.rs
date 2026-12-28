@@ -102,7 +102,7 @@ fn apply_and_drop_stash_restores_changes_and_removes_entry() {
     fs::write(&untracked, "new\n").unwrap();
     super::super::save_stash(&root, "wip edits").unwrap();
 
-    super::super::apply_stash(&root, 0).unwrap();
+    super::super::apply_stash(&root, 0, None).unwrap();
 
     assert_eq!(
         fs::read_to_string(&tracked).unwrap().replace("\r\n", "\n"),
@@ -115,9 +115,48 @@ fn apply_and_drop_stash_restores_changes_and_removes_entry() {
         "new\n"
     );
 
-    super::super::drop_stash(&root, 0).unwrap();
+    super::super::drop_stash(&root, 0, None).unwrap();
 
     assert!(list_stashes(&root).unwrap().is_empty());
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn stash_operations_reject_an_index_that_moved_to_another_stash() {
+    let root = canonical_test_temp_dir().join(format!(
+        "kuroya-stale-stash-index-{}-{}",
+        std::process::id(),
+        unique_suffix()
+    ));
+    fs::create_dir_all(&root).unwrap();
+    let repo = Repository::init(&root).unwrap();
+    configure_identity(&repo);
+    let tracked = root.join("tracked.txt");
+    fs::write(&tracked, "original\n").unwrap();
+    commit_all(&repo, "initial");
+    fs::write(&tracked, "older\n").unwrap();
+    super::super::save_stash(&root, "older").unwrap();
+    let listed = list_stashes(&root).unwrap().remove(0);
+    fs::write(&tracked, "newer\n").unwrap();
+    super::super::save_stash(&root, "newer").unwrap();
+    let expected = Some(listed.short_oid.as_str());
+
+    assert!(super::super::apply_stash(&root, listed.index, expected).is_err());
+    assert!(super::super::pop_stash(&root, listed.index, expected).is_err());
+    assert!(super::super::drop_stash(&root, listed.index, expected).is_err());
+
+    assert_eq!(
+        fs::read_to_string(&tracked).unwrap().replace("\r\n", "\n"),
+        "original\n"
+    );
+    assert_eq!(list_stashes(&root).unwrap().len(), 2);
+
+    super::super::drop_stash(&root, 1, expected).unwrap();
+
+    let remaining = list_stashes(&root).unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert!(remaining[0].message.contains("newer"));
 
     fs::remove_dir_all(root).unwrap();
 }
@@ -140,7 +179,7 @@ fn pop_stash_restores_changes_and_removes_entry() {
     fs::write(&untracked, "new\n").unwrap();
     super::super::save_stash(&root, "wip edits").unwrap();
 
-    super::super::pop_stash(&root, 0).unwrap();
+    super::super::pop_stash(&root, 0, None).unwrap();
 
     assert_eq!(
         fs::read_to_string(&tracked).unwrap().replace("\r\n", "\n"),

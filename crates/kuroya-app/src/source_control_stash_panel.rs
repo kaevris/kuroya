@@ -216,14 +216,14 @@ impl KuroyaApp {
                 SourceControlResolvedStashAction::CopyPatch(stash) => {
                     self.copy_stash_patch(ctx, &stash);
                 }
-                SourceControlResolvedStashAction::Apply(index) => {
-                    self.apply_git_stash(index);
+                SourceControlResolvedStashAction::Apply(stash) => {
+                    self.apply_git_stash(stash.index, Some(stash.short_oid));
                 }
-                SourceControlResolvedStashAction::Pop(index) => {
-                    self.pop_git_stash(index);
+                SourceControlResolvedStashAction::Pop(stash) => {
+                    self.pop_git_stash(stash.index, Some(stash.short_oid));
                 }
-                SourceControlResolvedStashAction::Drop(index) => {
-                    self.drop_git_stash(index);
+                SourceControlResolvedStashAction::Drop(stash) => {
+                    self.drop_git_stash(stash.index, Some(stash.short_oid));
                 }
                 SourceControlResolvedStashAction::Status(status) => {
                     self.status = status;
@@ -409,9 +409,9 @@ fn source_control_stash_action_target_identity_is_ambiguous(
 enum SourceControlResolvedStashAction {
     OpenChanges(GitStashEntry),
     CopyPatch(GitStashEntry),
-    Apply(usize),
-    Pop(usize),
-    Drop(usize),
+    Apply(GitStashEntry),
+    Pop(GitStashEntry),
+    Drop(GitStashEntry),
     Status(String),
 }
 
@@ -444,13 +444,13 @@ fn source_control_resolve_stash_action(
             SourceControlResolvedStashAction::CopyPatch(stash.clone())
         }
         SourceControlStashFooterActionKind::Apply => {
-            SourceControlResolvedStashAction::Apply(stash.index)
+            SourceControlResolvedStashAction::Apply(stash.clone())
         }
         SourceControlStashFooterActionKind::Pop => {
-            SourceControlResolvedStashAction::Pop(stash.index)
+            SourceControlResolvedStashAction::Pop(stash.clone())
         }
         SourceControlStashFooterActionKind::Drop => {
-            SourceControlResolvedStashAction::Drop(stash.index)
+            SourceControlResolvedStashAction::Drop(stash.clone())
         }
         SourceControlStashFooterActionKind::CopyRef => SourceControlResolvedStashAction::Status(
             copy_stash_to_clipboard(ctx, stash, SourceControlStashCopyKind::Ref),
@@ -1305,7 +1305,7 @@ mod tests {
         );
 
         match resolved {
-            Some(SourceControlResolvedStashAction::Apply(index)) => assert_eq!(index, 5),
+            Some(SourceControlResolvedStashAction::Apply(stash)) => assert_eq!(stash.index, 5),
             _ => panic!("expected shifted stash apply target"),
         }
     }

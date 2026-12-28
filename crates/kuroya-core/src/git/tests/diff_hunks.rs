@@ -832,6 +832,42 @@ fn worktree_diff_hunks_report_unstaged_hunk_metadata() {
 }
 
 #[test]
+fn unstage_staged_hunk_rejects_text_that_is_not_utf8() {
+    let root = canonical_test_temp_dir().join(format!(
+        "kuroya-unstage-non-utf8-hunk-{}-{}",
+        std::process::id(),
+        unique_suffix()
+    ));
+    fs::create_dir_all(&root).unwrap();
+    let repo = Repository::init(&root).unwrap();
+    let path = root.join("tracked.txt");
+    fs::write(
+        &path,
+        b"caf\xe9\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\n",
+    )
+    .unwrap();
+    commit_all(&repo, "initial");
+    let changed = b"caf\xe9\nTWO\nthree\nfour\nfive\nsix\nseven\nEIGHT\nnine\n";
+    fs::write(&path, changed).unwrap();
+    stage_path(&root, &path).unwrap();
+    let hunks = staged_diff_hunks(&root, &path).unwrap();
+
+    let error = unstage_staged_hunk(&root, &path, 0, hunks[0].fingerprint)
+        .unwrap_err()
+        .to_string();
+
+    assert!(error.contains("not valid UTF-8"), "{error}");
+    let index = Repository::open(&root).unwrap().index().unwrap();
+    let entry = index.get_path(Path::new("tracked.txt"), 0).unwrap();
+    assert_eq!(
+        repo.find_blob(entry.id).unwrap().content(),
+        changed.as_slice()
+    );
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn stage_worktree_hunk_stages_only_selected_hunk() {
     let root = canonical_test_temp_dir().join(format!(
         "kuroya-stage-hunk-{}-{}",

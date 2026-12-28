@@ -170,7 +170,18 @@ impl KuroyaApp {
         }
     }
 
-    pub(crate) fn apply_git_stash(&mut self, index: usize) {
+    /// The oid behind an index while the stash list is on screen; otherwise the index alone counts.
+    pub(crate) fn listed_git_stash_oid(&self, index: usize) -> Option<String> {
+        if !self.source_control_stashes_open {
+            return None;
+        }
+        self.source_control_stashes
+            .iter()
+            .find(|stash| stash.index == index)
+            .map(|stash| stash.short_oid.clone())
+    }
+
+    pub(crate) fn apply_git_stash(&mut self, index: usize, expected_oid: Option<String>) {
         if !self.require_trusted_source_control_mutation("applying a stash") {
             return;
         }
@@ -181,7 +192,7 @@ impl KuroyaApp {
         self.set_git_progress_status(git_stash_apply_pending_status(index));
         self.record_async_task_started("Git Stash Apply", index_detail(index));
         self.runtime.spawn_blocking(move || {
-            let result = apply_stash(&git_root, index);
+            let result = apply_stash(&git_root, index, expected_oid.as_deref());
             let event = match result {
                 Ok(()) => UiEvent::GitStashApplied {
                     root: event_root,
@@ -199,7 +210,7 @@ impl KuroyaApp {
         });
     }
 
-    pub(crate) fn pop_git_stash(&mut self, index: usize) {
+    pub(crate) fn pop_git_stash(&mut self, index: usize, expected_oid: Option<String>) {
         if !self.require_trusted_source_control_mutation("popping a stash") {
             return;
         }
@@ -210,7 +221,7 @@ impl KuroyaApp {
         self.set_git_progress_status(git_stash_pop_pending_status(index));
         self.record_async_task_started("Git Stash Pop", index_detail(index));
         self.runtime.spawn_blocking(move || {
-            let result = pop_stash(&git_root, index);
+            let result = pop_stash(&git_root, index, expected_oid.as_deref());
             let event = match result {
                 Ok(()) => UiEvent::GitStashPopped {
                     root: event_root,
@@ -228,7 +239,7 @@ impl KuroyaApp {
         });
     }
 
-    pub(crate) fn drop_git_stash(&mut self, index: usize) {
+    pub(crate) fn drop_git_stash(&mut self, index: usize, expected_oid: Option<String>) {
         if !self.require_trusted_source_control_mutation("dropping a stash") {
             return;
         }
@@ -239,7 +250,7 @@ impl KuroyaApp {
         self.set_git_progress_status(git_stash_drop_pending_status(index));
         self.record_async_task_started("Git Stash Drop", index_detail(index));
         self.runtime.spawn_blocking(move || {
-            let result = drop_stash(&git_root, index);
+            let result = drop_stash(&git_root, index, expected_oid.as_deref());
             let event = match result {
                 Ok(()) => UiEvent::GitStashDropped {
                     root: event_root,
@@ -944,13 +955,13 @@ mod tests {
         app.spawn_git_stash_save("work in progress".to_owned());
         assert_restricted_status(&app, "creating a stash");
 
-        app.apply_git_stash(0);
+        app.apply_git_stash(0, None);
         assert_restricted_status(&app, "applying a stash");
 
-        app.pop_git_stash(0);
+        app.pop_git_stash(0, None);
         assert_restricted_status(&app, "popping a stash");
 
-        app.drop_git_stash(0);
+        app.drop_git_stash(0, None);
         assert_restricted_status(&app, "dropping a stash");
 
         app.pending_source_control_stash_save = Some(PendingSourceControlStashSave::Saving {

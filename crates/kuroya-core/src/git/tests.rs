@@ -121,3 +121,22 @@ fn canonical_test_temp_dir() -> PathBuf {
 
     strip_verbatim_prefix(fs::canonicalize(std::env::temp_dir()).unwrap())
 }
+
+#[test]
+fn line_insertion_in_large_file_does_not_mark_following_lines() {
+    let old = (0..2_000)
+        .map(|line| format!("line-{line}\n"))
+        .collect::<String>();
+    let new = old.replacen("line-10\n", "line-10\ninserted\n", 1);
+
+    let changes = line_change_kinds(&old, &new, 20_000);
+
+    assert_eq!(
+        changes.into_iter().collect::<Vec<_>>(),
+        vec![(12, GitLineChangeKind::Added)]
+    );
+    assert_eq!(
+        unified_diff_hunks(&old, &new, 1),
+        "@@ -11,2 +11,3 @@\n line-10\n+inserted\n line-11\n"
+    );
+}
