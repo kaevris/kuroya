@@ -152,17 +152,28 @@ jobs:
           mkdir -p "$stage"
           curl -fsSL -o work/clangd.zip \
             "https://github.com/clangd/clangd/releases/download/${CLANGD_VERSION}/clangd-${flavor}-${CLANGD_VERSION}.zip"
-          inner="clangd_${CLANGD_VERSION}/bin/clangd${EXE}"
           case "$PLATFORM" in
             windows-x64)
-              7z x -y -o"unpack/clangd" work/clangd.zip "$inner" >/dev/null
+              7z x -y -o"unpack/clangd" work/clangd.zip >/dev/null
               ;;
             *)
-              unzip -q work/clangd.zip "$inner" -d unpack/clangd
+              unzip -q work/clangd.zip -d unpack/clangd
               ;;
           esac
-          cp "unpack/clangd/$inner" "$stage/"
-          "$stage/clangd${EXE}" --version
+          # clangd finds its built-in headers at ../lib/clang/<version>/include
+          # relative to its own directory, so the bundle keeps that layout.
+          inner="unpack/clangd/clangd_${CLANGD_VERSION}"
+          mkdir -p "$stage/bin"
+          cp "$inner/bin/clangd${EXE}" "$stage/bin/"
+          cp "$inner/LICENSE.TXT" "$stage/"
+          for headers in "$inner"/lib/clang/*/include; do
+            resource="lib/clang/$(basename "$(dirname "$headers")")"
+            mkdir -p "$stage/$resource"
+            cp -R "$headers" "$stage/$resource/"
+          done
+          "$stage/bin/clangd${EXE}" --version
+          printf '#include <stddef.h>\nsize_t probe;\n' > work/probe.c
+          "$stage/bin/clangd${EXE}" --check=work/probe.c
 
       - name: Bundle lua-language-server
         shell: bash
@@ -176,21 +187,20 @@ jobs:
             macos-x64) EXE=; flavor="darwin-x64"; archive="tar.gz" ;;
           esac
           stage="work/lua-language-server"
-          mkdir -p "$stage" "unpack/luals"
+          mkdir -p "$stage"
           curl -fsSL -o "work/luals.${archive}" \
             "https://github.com/LuaLS/lua-language-server/releases/download/${LUA_LS_VERSION}/lua-language-server-${LUA_LS_VERSION}-${flavor}.${archive}"
           case "$PLATFORM" in
             windows-x64)
-              7z x -y -o"unpack/luals" work/luals.zip "bin/lua-language-server.exe" >/dev/null
-              cp "unpack/luals/bin/lua-language-server.exe" "$stage/"
+              7z x -y -o"$stage" work/luals.zip >/dev/null
               ;;
             *)
-              tar -xzf "work/luals.${archive}" -C unpack/luals bin/lua-language-server
-              cp "unpack/luals/bin/lua-language-server" "$stage/"
-              chmod +x "$stage/lua-language-server"
+              tar -xzf "work/luals.${archive}" -C "$stage"
+              chmod +x "$stage/bin/lua-language-server"
               ;;
           esac
-          test -s "$stage/lua-language-server${EXE}"
+          # The binary only runs next to the scripts it ships with.
+          "$stage/bin/lua-language-server${EXE}" --version
 
       - name: Bundle marksman
         shell: bash
@@ -221,15 +231,14 @@ jobs:
           set -euo pipefail
           for stage in work/*/; do
             server="$(basename "$stage")"
-            entry="$(basename "$(printf '%s\n' "$stage"*)")"
-            if [ ! -e "${stage}${entry}" ]; then
-              echo "no binary staged in $stage" >&2
+            if [ -z "$(ls "$stage")" ]; then
+              echo "no files staged in $stage" >&2
               exit 1
             fi
             if [ "$ARCHIVE" = "zip" ]; then
-              (cd "$stage" && 7z a -tzip "../../dist/lsp-${server}-${PLATFORM}.zip" "$entry" >/dev/null)
+              (cd "$stage" && 7z a -tzip "../../dist/lsp-${server}-${PLATFORM}.zip" ./* >/dev/null)
             else
-              tar -czf "dist/lsp-${server}-${PLATFORM}.tar.gz" -C "$stage" "$entry"
+              (cd "$stage" && tar -czf "../../dist/lsp-${server}-${PLATFORM}.tar.gz" -- *)
             fi
           done
           cd dist

@@ -3,6 +3,7 @@ display_name = "clangd"
 languages = ["cpp"]
 asset = "lsp-clangd-{platform}"
 launch = "clangd"
+bundle_launch = "bin/clangd"
 install = "repo"
 
 [verify]

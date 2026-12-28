@@ -3,6 +3,7 @@ display_name = "lua-language-server"
 languages = ["lua"]
 asset = "lsp-lua-language-server-{platform}"
 launch = "lua-language-server"
+bundle_launch = "bin/lua-language-server"
 install = "repo"
 
 [verify]

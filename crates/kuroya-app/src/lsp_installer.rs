@@ -4,7 +4,10 @@ use crate::{
     ui_events::UiEvent,
 };
 use anyhow::Context;
-use kuroya_core::{LspServerConfig, lsp_registry::registry_entry_for};
+use kuroya_core::{
+    LspServerConfig,
+    lsp_registry::{lsp_binary_path, registry_entry_for},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
@@ -108,14 +111,11 @@ fn lsp_bundle_marker_path(bundle_dir: &Path) -> PathBuf {
 }
 
 pub(crate) fn lsp_bundle_binary_path(bundle_dir: &Path, launch: &str) -> PathBuf {
+    let mut path = bundle_dir.to_path_buf();
+    path.extend(launch.split('/'));
     #[cfg(windows)]
-    {
-        bundle_dir.join(format!("{launch}.exe"))
-    }
-    #[cfg(not(windows))]
-    {
-        bundle_dir.join(launch)
-    }
+    path.as_mut_os_string().push(".exe");
+    path
 }
 
 pub(crate) fn read_installed_lsp_bundle(bundle_dir: &Path) -> Option<InstalledLspBundle> {
@@ -143,6 +143,9 @@ pub(crate) fn lsp_bundle_command_override(config: &LspServerConfig) -> Option<Pa
     }
     let bundle_dir = lsp_bundle_dir(&definition.id);
     let bundle = read_installed_lsp_bundle(&bundle_dir)?;
+    if bundle.launch != definition.bundle_launch() {
+        return None;
+    }
     let binary = lsp_bundle_binary_path(&bundle_dir, &bundle.launch);
     binary.is_file().then_some(binary)
 }
@@ -150,7 +153,30 @@ pub(crate) fn lsp_bundle_command_override(config: &LspServerConfig) -> Option<Pa
 pub(crate) fn resolved_lsp_server_command(config: &LspServerConfig) -> String {
     lsp_bundle_command_override(config)
         .map(|path| path.to_string_lossy().into_owned())
-        .unwrap_or_else(|| config.command.clone())
+        .unwrap_or_else(|| spawnable_lsp_command(&config.command))
+}
+
+/// Windows only starts `.exe` files by bare name, so npm's `.cmd` shims have to
+/// be spawned by their full path.
+pub(crate) fn spawnable_lsp_command(command: &str) -> String {
+    if cfg!(windows)
+        && let Some(path) = lsp_binary_path(command)
+    {
+        return path.to_string_lossy().into_owned();
+    }
+    command.to_owned()
+}
+
+/// Keeps console programs from opening a console window on Windows.
+pub(crate) fn hide_console_window(
+    command: &mut tokio::process::Command,
+) -> &mut tokio::process::Command {
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
 }
 
 pub(crate) fn rust_install_decision(rustup_available: bool) -> RustInstallDecision {
@@ -163,7 +189,7 @@ pub(crate) fn rust_install_decision(rustup_available: bool) -> RustInstallDecisi
 
 pub(crate) async fn detect_rustup() -> bool {
     matches!(
-        tokio::process::Command::new("rustup")
+        hide_console_window(&mut tokio::process::Command::new("rustup"))
             .arg("--version")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -199,11 +225,7 @@ pub(crate) async fn download_and_install_lsp_bundle(
     let expected_checksum =
         fetch_lsp_bundle_checksum(&client, &checksum_url, &install.asset).await?;
     let bundle_dir = lsp_bundle_dir(&install.id);
-    tokio::fs::create_dir_all(&bundle_dir)
-        .await
-        .map_err(|error| LspInstallFailure::Download {
-            detail: format!("could not create {}: {error}", bundle_dir.display()),
-        })?;
+    reset_lsp_bundle_dir(&bundle_dir)?;
     let response =
         client
             .get(&asset_url)
@@ -249,6 +271,52 @@ pub(crate) async fn download_and_install_lsp_bundle(
             Err(failure)
         }
     }
+}
+
+/// Records a verified bundle as installed, or deletes it so that a server that
+/// does not start is offered for install again.
+pub(crate) fn finish_lsp_bundle_install(
+    install: &RepoBundleInstall,
+    verified: Result<(), LspInstallFailure>,
+) -> Result<(), LspInstallFailure> {
+    finish_lsp_bundle_install_in(&lsp_bundle_dir(&install.id), install, verified)
+}
+
+fn finish_lsp_bundle_install_in(
+    bundle_dir: &Path,
+    install: &RepoBundleInstall,
+    verified: Result<(), LspInstallFailure>,
+) -> Result<(), LspInstallFailure> {
+    let result = verified.and_then(|()| {
+        write_installed_lsp_bundle(
+            bundle_dir,
+            &InstalledLspBundle {
+                asset: install.asset.clone(),
+                launch: install.launch.clone(),
+            },
+        )
+        .map_err(|error| LspInstallFailure::Extract {
+            detail: error.to_string(),
+        })
+    });
+    if result.is_err() {
+        let _ = std::fs::remove_dir_all(bundle_dir);
+    }
+    result
+}
+
+fn reset_lsp_bundle_dir(bundle_dir: &Path) -> Result<(), LspInstallFailure> {
+    match std::fs::remove_dir_all(bundle_dir) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            return Err(LspInstallFailure::Download {
+                detail: format!("could not clear {}: {error}", bundle_dir.display()),
+            });
+        }
+        _ => {}
+    }
+    std::fs::create_dir_all(bundle_dir).map_err(|error| LspInstallFailure::Download {
+        detail: format!("could not create {}: {error}", bundle_dir.display()),
+    })
 }
 
 async fn fetch_lsp_bundle_checksum(
@@ -394,22 +462,9 @@ async fn activate_lsp_archive(
     let binary_path = lsp_bundle_binary_path(bundle_dir, launch);
     if !binary_path.is_file() {
         return Err(LspInstallFailure::Extract {
-            detail: format!("the archive did not contain {launch} at its root"),
+            detail: format!("the archive did not contain {launch}"),
         });
     }
-    write_installed_lsp_bundle(
-        bundle_dir,
-        &InstalledLspBundle {
-            asset: archive_path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-            launch: launch.to_owned(),
-        },
-    )
-    .map_err(|error| LspInstallFailure::Extract {
-        detail: error.to_string(),
-    })?;
     let _ = std::fs::remove_file(archive_path);
     Ok(binary_path)
 }
@@ -431,10 +486,7 @@ pub(crate) fn lsp_archive_entry_escapes_target(entry: &str) -> bool {
 async fn list_archive_entries(archive_path: &Path) -> Result<Vec<String>, LspInstallFailure> {
     #[cfg(windows)]
     {
-        let script = format!(
-            "Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::OpenRead('{}').Entries.FullName",
-            powershell_single_quoted(archive_path)
-        );
+        let script = powershell_list_script(archive_path);
         let output = run_windows_powershell(&script).await?;
         if !output.status.success() {
             return Err(LspInstallFailure::Extract {
@@ -479,11 +531,7 @@ async fn extract_lsp_archive(
 ) -> Result<(), LspInstallFailure> {
     #[cfg(windows)]
     {
-        let script = format!(
-            "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
-            powershell_single_quoted(archive_path),
-            powershell_single_quoted(target_dir)
-        );
+        let script = powershell_extract_script(archive_path, target_dir);
         let output = run_windows_powershell(&script).await?;
         if !output.status.success() {
             return Err(LspInstallFailure::Extract {
@@ -520,7 +568,7 @@ async fn extract_lsp_archive(
 
 #[cfg(windows)]
 async fn run_windows_powershell(script: &str) -> Result<std::process::Output, LspInstallFailure> {
-    tokio::process::Command::new("powershell")
+    hide_console_window(&mut tokio::process::Command::new("powershell"))
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -537,7 +585,25 @@ async fn run_windows_powershell(script: &str) -> Result<std::process::Output, Ls
         })
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
+fn powershell_list_script(archive_path: &Path) -> String {
+    format!(
+        "Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::OpenRead({}).Entries.FullName",
+        powershell_single_quoted(archive_path)
+    )
+}
+
+#[cfg(any(windows, test))]
+fn powershell_extract_script(archive_path: &Path, target_dir: &Path) -> String {
+    format!(
+        "$ProgressPreference = 'SilentlyContinue'; Expand-Archive -LiteralPath {} -DestinationPath {} -Force",
+        powershell_single_quoted(archive_path),
+        powershell_single_quoted(target_dir)
+    )
+}
+
+/// Returns the path as a PowerShell string literal, quotes included.
+#[cfg(any(windows, test))]
 fn powershell_single_quoted(path: &Path) -> String {
     format!("'{}'", path.to_string_lossy().replace('\'', "''"))
 }
@@ -594,16 +660,18 @@ pub(crate) fn spawn_lsp_download_progress_task(
 mod tests {
     use super::{
         InstalledLspBundle, LspInstallFailure, RepoBundleInstall, RustInstallDecision,
-        finalize_lsp_download, lsp_archive_entry_escapes_target, lsp_bundle_binary_path,
-        lsp_bundle_command_override, lsp_bundle_dir, lsp_bundles_dir, lsp_download_url_is_pinned,
-        lsp_release_asset_url, lsp_release_checksum_url, read_installed_lsp_bundle,
-        resolved_lsp_server_command, rust_install_decision, write_installed_lsp_bundle,
+        finalize_lsp_download, finish_lsp_bundle_install_in, lsp_archive_entry_escapes_target,
+        lsp_bundle_binary_path, lsp_bundle_command_override, lsp_bundle_dir, lsp_bundles_dir,
+        lsp_download_url_is_pinned, lsp_release_asset_url, lsp_release_checksum_url,
+        powershell_extract_script, powershell_list_script, read_installed_lsp_bundle,
+        reset_lsp_bundle_dir, resolved_lsp_server_command, rust_install_decision,
+        write_installed_lsp_bundle,
     };
     use kuroya_core::{LspServerConfig, lsp_registry::registry_entry_for};
     use sha2::{Digest, Sha256};
     use std::{
         fs,
-        path::PathBuf,
+        path::{Path, PathBuf},
         sync::{
             Arc,
             atomic::{AtomicU64, Ordering},
@@ -841,7 +909,10 @@ mod tests {
         for id in ["go", "c", "cpp"] {
             let bundle_dir = lsp_bundle_dir(id);
             fs::create_dir_all(&bundle_dir).expect("bundle dir");
-            let launch = registry_entry_for(id).expect("entry").launch.clone();
+            let launch = registry_entry_for(id)
+                .expect("entry")
+                .bundle_launch()
+                .to_owned();
             write_installed_lsp_bundle(
                 &bundle_dir,
                 &InstalledLspBundle {
@@ -850,7 +921,9 @@ mod tests {
                 },
             )
             .expect("marker write");
-            fs::write(lsp_bundle_binary_path(&bundle_dir, &launch), b"binary").unwrap();
+            let binary = lsp_bundle_binary_path(&bundle_dir, &launch);
+            fs::create_dir_all(binary.parent().unwrap()).unwrap();
+            fs::write(binary, b"binary").unwrap();
         }
 
         let go = lsp_server_config("go", "gopls");
@@ -869,6 +942,19 @@ mod tests {
             resolved_lsp_server_command(&lsp_server_config("cpp", "clangd-custom")),
             "clangd-custom",
             "a customized command keeps the user's value"
+        );
+
+        write_installed_lsp_bundle(
+            &lsp_bundle_dir("cpp"),
+            &InstalledLspBundle {
+                asset: "lsp-sample-windows-x64.zip".to_owned(),
+                launch: "clangd".to_owned(),
+            },
+        )
+        .expect("marker write");
+        assert!(
+            lsp_bundle_command_override(&cpp).is_none(),
+            "bundles from before the current layout count as not installed"
         );
 
         let python = lsp_server_config("python", "pyright-langserver");
@@ -894,6 +980,106 @@ mod tests {
         for id in ["go", "c", "cpp"] {
             std::fs::remove_dir_all(lsp_bundle_dir(id)).ok();
         }
+    }
+
+    #[test]
+    fn powershell_scripts_quote_each_path_exactly_once() {
+        let archive = Path::new(r"C:\Users\O'Brien\lsps\go\lsp-gopls-windows-x64.zip");
+        let target = Path::new(r"C:\Users\O'Brien\lsps\go");
+
+        assert!(powershell_list_script(archive).ends_with(
+            r"OpenRead('C:\Users\O''Brien\lsps\go\lsp-gopls-windows-x64.zip').Entries.FullName"
+        ));
+        assert!(powershell_extract_script(archive, target).ends_with(
+            r"Expand-Archive -LiteralPath 'C:\Users\O''Brien\lsps\go\lsp-gopls-windows-x64.zip' -DestinationPath 'C:\Users\O''Brien\lsps\go' -Force"
+        ));
+    }
+
+    #[test]
+    fn archives_install_with_the_binary_in_a_subdirectory() {
+        let sandbox = unique_bundle_sandbox("it's nested");
+        let staged = sandbox.join("staged");
+        let bundle_dir = sandbox.join("lua");
+        fs::create_dir_all(staged.join("bin")).unwrap();
+        fs::create_dir_all(&bundle_dir).unwrap();
+        fs::write(staged.join("main.lua"), b"script").unwrap();
+        fs::write(lsp_bundle_binary_path(&staged, "bin/server"), b"binary").unwrap();
+        let archive = bundle_dir.join(if cfg!(windows) {
+            "bundle.zip"
+        } else {
+            "bundle.tar.gz"
+        });
+        #[cfg(windows)]
+        let status = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command"])
+            .arg(format!(
+                "Compress-Archive -Path (Join-Path {} '*') -DestinationPath {}",
+                super::powershell_single_quoted(&staged),
+                super::powershell_single_quoted(&archive)
+            ))
+            .status();
+        #[cfg(not(windows))]
+        let status = std::process::Command::new("tar")
+            .arg("-czf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(&staged)
+            .args(["bin", "main.lua"])
+            .status();
+        assert!(status.expect("archive tool should run").success());
+
+        let binary = Runtime::new()
+            .expect("test runtime")
+            .block_on(super::activate_lsp_archive(
+                &bundle_dir,
+                &archive,
+                "bin/server",
+            ))
+            .expect("archive should install");
+
+        assert_eq!(binary, lsp_bundle_binary_path(&bundle_dir, "bin/server"));
+        assert_eq!(fs::read(&binary).unwrap(), b"binary");
+        assert_eq!(fs::read(bundle_dir.join("main.lua")).unwrap(), b"script");
+        assert!(!archive.exists());
+        assert!(read_installed_lsp_bundle(&bundle_dir).is_none());
+
+        fs::remove_dir_all(sandbox).unwrap();
+    }
+
+    #[test]
+    fn bundles_count_as_installed_only_after_verification() {
+        let sandbox = unique_bundle_sandbox("finish");
+        let bundle_dir = sandbox.join("lua");
+        let install = RepoBundleInstall {
+            id: "lua".to_owned(),
+            asset: "lsp-lua-language-server-linux-x64.tar.gz".to_owned(),
+            launch: "bin/lua-language-server".to_owned(),
+        };
+
+        reset_lsp_bundle_dir(&bundle_dir).unwrap();
+        finish_lsp_bundle_install_in(&bundle_dir, &install, Ok(())).unwrap();
+        assert_eq!(
+            read_installed_lsp_bundle(&bundle_dir).map(|bundle| bundle.launch),
+            Some("bin/lua-language-server".to_owned())
+        );
+
+        reset_lsp_bundle_dir(&bundle_dir).unwrap();
+        assert!(
+            read_installed_lsp_bundle(&bundle_dir).is_none(),
+            "starting a new install clears the old marker"
+        );
+
+        let result = finish_lsp_bundle_install_in(
+            &bundle_dir,
+            &install,
+            Err(LspInstallFailure::Verify {
+                detail: "exited with 1".to_owned(),
+            }),
+        );
+        assert!(matches!(result, Err(LspInstallFailure::Verify { .. })));
+        assert!(!bundle_dir.exists());
+
+        fs::remove_dir_all(sandbox).unwrap();
     }
 
     #[test]

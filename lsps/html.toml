@@ -8,4 +8,5 @@ reason = "requires Node.js and npm"
 
 [verify]
 command = "vscode-html-language-server"
-args = ["--version"]
+args = ["--stdio"]
+handshake = true
