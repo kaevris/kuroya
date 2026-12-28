@@ -4,12 +4,14 @@ use std::io;
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, BufReader},
     process::ChildStdout,
+    sync::mpsc,
 };
 
 const CONTENT_LENGTH_PREFIX: &[u8] = b"Content-Length:";
 const HEADER_LINE_CAPACITY: usize =
     CONTENT_LENGTH_PREFIX.len() + " ".len() + CONTENT_LENGTH_DIGIT_CAPACITY + "\r\n".len();
 const CONTENT_LENGTH_DIGIT_CAPACITY: usize = 20;
+const MESSAGE_QUEUE_CAPACITY: usize = 32;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -34,6 +36,28 @@ pub(in crate::lsp_client) async fn read_message(
     buffer: &mut LspMessageReadBuffer,
 ) -> anyhow::Result<Option<Value>> {
     read_message_from(stdout, buffer).await
+}
+
+/// Reads messages on their own task. A read that is dropped halfway loses the
+/// bytes it already took, so it must not be raced against other work directly.
+pub(in crate::lsp_client) fn spawn_message_reader<R>(
+    mut reader: R,
+) -> mpsc::Receiver<anyhow::Result<Option<Value>>>
+where
+    R: AsyncBufRead + Unpin + Send + 'static,
+{
+    let (tx, rx) = mpsc::channel(MESSAGE_QUEUE_CAPACITY);
+    tokio::spawn(async move {
+        let mut buffer = LspMessageReadBuffer::default();
+        loop {
+            let message = read_message_from(&mut reader, &mut buffer).await;
+            let finished = !matches!(message, Ok(Some(_)));
+            if tx.send(message).await.is_err() || finished {
+                break;
+            }
+        }
+    });
+    rx
 }
 
 async fn read_message_from<R>(
@@ -219,8 +243,32 @@ mod tests {
     use super::{
         LspMessageReadBuffer, MAX_BODY_BYTES, MAX_BODY_CAPACITY_TO_RETAIN, MAX_HEADER_BYTES,
         MAX_HEADER_LINE_BYTES, parse_content_length_header, parse_message_body, read_header_line,
-        read_message_from, trim_ascii_end,
+        read_message_from, spawn_message_reader, trim_ascii_end,
     };
+
+    #[tokio::test]
+    async fn message_reader_survives_a_cancelled_receive_mid_body() {
+        use std::time::Duration;
+        use tokio::io::{AsyncWriteExt, BufReader, duplex};
+
+        let body = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"result":"{}"}}"#,
+            "x".repeat(32 * 1024)
+        );
+        let frame = lsp_frame(body.as_bytes());
+        let (mut server, client) = duplex(64 * 1024);
+        let mut messages = spawn_message_reader(BufReader::new(client));
+
+        server.write_all(&frame[..20_000]).await.unwrap();
+        let waited = tokio::time::timeout(Duration::from_millis(50), messages.recv()).await;
+        assert!(waited.is_err(), "the message is not complete yet");
+        server.write_all(&frame[20_000..]).await.unwrap();
+
+        let message = messages.recv().await.unwrap().unwrap().unwrap();
+        assert_eq!(message["id"], 1);
+        drop(server);
+        assert!(messages.recv().await.unwrap().unwrap().is_none());
+    }
 
     #[test]
     fn content_length_header_is_parsed_from_raw_header_bytes() {
