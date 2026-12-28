@@ -252,6 +252,20 @@ impl DiffLine {
         !matches!(self, Self::Context { .. })
     }
 
+    fn shifted_by(mut self, offset: usize) -> Self {
+        match &mut self {
+            Self::Context {
+                old_line, new_line, ..
+            } => {
+                *old_line += offset;
+                *new_line += offset;
+            }
+            Self::Delete { old_line, .. } => *old_line += offset,
+            Self::Insert { new_line, .. } => *new_line += offset,
+        }
+        self
+    }
+
     fn write_to(&self, output: &mut String) {
         match self {
             Self::Context { text, .. } => {
@@ -798,11 +812,55 @@ fn diff_lines_from_slices(
         if exact_diff_cells_allowed(exact_cells, options.max_computation_time_ms) {
             exact_diff_lines(old_lines, new_lines, options)
         } else {
-            positional_diff_lines(old_lines, new_lines, options)
+            trimmed_diff_lines(old_lines, new_lines, options)
         }
     } else {
         positional_diff_lines(old_lines, new_lines, options)
     }
+}
+
+// Files over the exact limit usually differ in a small region only. Comparing them by position
+// alone would report every line after a single insertion as changed.
+fn trimmed_diff_lines(
+    old_lines: &[&str],
+    new_lines: &[&str],
+    options: DiffOptions,
+) -> Vec<DiffLine> {
+    let prefix = old_lines
+        .iter()
+        .zip(new_lines)
+        .take_while(|(old, new)| diff_lines_equal(old, new, options))
+        .count();
+    let suffix = old_lines[prefix..]
+        .iter()
+        .rev()
+        .zip(new_lines[prefix..].iter().rev())
+        .take_while(|(old, new)| diff_lines_equal(old, new, options))
+        .count();
+    let old_end = old_lines.len() - suffix;
+    let new_end = new_lines.len() - suffix;
+    let old_changed = &old_lines[prefix..old_end];
+    let new_changed = &new_lines[prefix..new_end];
+    let exact_cells = old_changed.len().saturating_mul(new_changed.len());
+    let changed = if exact_diff_cells_allowed(exact_cells, options.max_computation_time_ms) {
+        exact_diff_lines(old_changed, new_changed, options)
+    } else {
+        positional_diff_lines(old_changed, new_changed, options)
+    };
+
+    let mut lines = Vec::with_capacity(prefix + changed.len() + suffix);
+    lines.extend((0..prefix).map(|index| DiffLine::Context {
+        old_line: index + 1,
+        new_line: index + 1,
+        text: old_lines[index].to_owned(),
+    }));
+    lines.extend(changed.into_iter().map(|line| line.shifted_by(prefix)));
+    lines.extend((0..suffix).map(|index| DiffLine::Context {
+        old_line: old_end + index + 1,
+        new_line: new_end + index + 1,
+        text: old_lines[old_end + index].to_owned(),
+    }));
+    lines
 }
 
 fn exact_diff_lines(old_lines: &[&str], new_lines: &[&str], options: DiffOptions) -> Vec<DiffLine> {

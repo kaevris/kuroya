@@ -147,8 +147,12 @@ impl KuroyaApp {
             self.active_pane = 1;
             self.next_pane_id = self.next_pane_id.max(2);
         } else if !self.panes.iter().any(|pane| pane.id == self.active_pane) {
-            let recipient = position.min(self.panes.len() - 1);
-            self.active_pane = self.panes[recipient].id;
+            // New panes open to the right of their source, so return to the left neighbour.
+            let recipient = &self.panes[position.saturating_sub(1)];
+            self.active_pane = recipient.id;
+            if recipient.active.is_some() {
+                self.active = recipient.active;
+            }
         }
         if self.focused_pane == Some(removed.id) {
             self.focused_pane = Some(self.active_pane);
@@ -462,6 +466,34 @@ mod tests {
                 .find(|pane| pane.id == pane_id)
                 .is_some_and(|pane| pane.active.is_none())
         );
+    }
+
+    #[test]
+    fn close_orphaned_panes_returns_to_the_pane_the_open_started_from() {
+        let root = PathBuf::from("workspace");
+        let mut app = app_for_test(root.clone());
+        for (id, name) in [(7, "left.rs"), (8, "right.rs")] {
+            app.buffers.push(TextBuffer::from_text(
+                id,
+                Some(root.join(name)),
+                "text\n".to_owned(),
+            ));
+        }
+        app.panes[0].active = Some(7);
+        let source_pane = app.panes[0].id;
+        app.insert_editor_pane_right(Some(8));
+        app.active_pane = source_pane;
+        app.active = Some(7);
+        let orphan_pane = app.insert_editor_pane_right(None);
+        app.active_pane = orphan_pane;
+        app.focused_pane = Some(orphan_pane);
+
+        app.close_orphaned_panes(&[orphan_pane]);
+
+        assert_eq!(app.panes.len(), 2);
+        assert_eq!(app.active_pane, source_pane);
+        assert_eq!(app.focused_pane, Some(source_pane));
+        assert_eq!(app.active, Some(7));
     }
 
     #[test]

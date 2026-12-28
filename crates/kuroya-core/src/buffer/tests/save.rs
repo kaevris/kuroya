@@ -95,3 +95,17 @@ fn inserted_text_keeps_the_line_endings_of_the_buffer() {
     single_line.insert_at_cursors("one\r\ntwo");
     assert_eq!(single_line.text(), "one\r\ntwoa");
 }
+
+#[test]
+fn save_cleanup_keeps_the_cursor_in_place() {
+    let mut buffer = TextBuffer::from_text(1, None, "one  \ntwo\n".to_owned());
+    buffer.set_single_cursor(1);
+
+    assert!(buffer.apply_save_cleanup(true, true, true));
+    assert_eq!(buffer.text(), "one\ntwo\n");
+    assert_eq!(buffer.cursor_position().line, 0);
+    assert_eq!(buffer.cursor_position().column, 1);
+    assert!(buffer.undo());
+    assert_eq!(buffer.text(), "one  \ntwo\n");
+    assert_eq!(buffer.cursor_position().column, 1);
+}

@@ -137,10 +137,11 @@ pub(super) fn terminal_alternate_scroll_input(
         return None;
     }
     let repeat = terminal_wheel_input_repeat(delta_rows)?;
-    let input = if delta_rows.is_positive() {
-        "\x1b[A"
-    } else {
-        "\x1b[B"
+    let input = match (delta_rows.is_positive(), screen.application_cursor()) {
+        (true, false) => "\x1b[A",
+        (false, false) => "\x1b[B",
+        (true, true) => "\x1bOA",
+        (false, true) => "\x1bOB",
     };
     Some(input.repeat(repeat))
 }
@@ -314,7 +315,6 @@ fn terminal_text_for_range(screen: &vt100::Screen, range: TerminalSelectionRange
     let mut emitted_lines = 0usize;
     let mut pending_empty_lines = 0usize;
     for row in start_row..=end_row {
-        line.clear();
         let start_col = if row == range.start.row {
             range.start.col.min(cols)
         } else {
@@ -325,11 +325,10 @@ fn terminal_text_for_range(screen: &vt100::Screen, range: TerminalSelectionRange
         } else {
             cols
         };
-        if end_col <= start_col {
-            pending_empty_lines += 1;
+        push_terminal_row_text(&mut line, screen, row, start_col, end_col);
+        if row < end_row && screen.row_wrapped(row) {
             continue;
         }
-        line.extend((start_col..end_col).filter_map(|col| terminal_cell_char(screen, row, col)));
         let trimmed_len = line.trim_end().len();
         line.truncate(trimmed_len);
         if line.is_empty() {
@@ -338,15 +337,35 @@ fn terminal_text_for_range(screen: &vt100::Screen, range: TerminalSelectionRange
         }
         flush_pending_terminal_empty_lines(&mut text, &mut emitted_lines, &mut pending_empty_lines);
         push_terminal_text_line(&mut text, &mut emitted_lines, &line);
+        line.clear();
     }
     text
 }
 
-fn terminal_cell_char(screen: &vt100::Screen, row: u16, col: u16) -> Option<char> {
-    let cell = screen.cell(row, col)?;
-    (!cell.is_wide_continuation())
-        .then(|| cell.contents().chars().next())
-        .flatten()
+fn push_terminal_row_text(
+    line: &mut String,
+    screen: &vt100::Screen,
+    row: u16,
+    start_col: u16,
+    end_col: u16,
+) {
+    // Tabs and cursor moves leave empty cells that still take up a column.
+    let mut empty_cells = 0usize;
+    for col in start_col..end_col {
+        let Some(cell) = screen.cell(row, col) else {
+            break;
+        };
+        if cell.is_wide_continuation() {
+            continue;
+        }
+        if cell.has_contents() {
+            line.extend(std::iter::repeat_n(' ', empty_cells));
+            empty_cells = 0;
+            line.push_str(cell.contents());
+        } else {
+            empty_cells += 1;
+        }
+    }
 }
 
 pub(super) fn trimmed_terminal_text(contents: &str) -> String {

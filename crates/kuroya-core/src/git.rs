@@ -1084,6 +1084,21 @@ fn stash_oid_by_index(repo: &mut Repository, index: usize) -> anyhow::Result<Oid
     found.ok_or_else(|| anyhow!("could not find git stash {index}"))
 }
 
+fn ensure_stash_matches(
+    repo: &mut Repository,
+    index: usize,
+    expected_oid: Option<&str>,
+) -> anyhow::Result<()> {
+    let Some(expected_oid) = expected_oid else {
+        return Ok(());
+    };
+    let oid = stash_oid_by_index(repo, index)?.to_string();
+    if expected_oid.is_empty() || !oid.starts_with(expected_oid) {
+        return Err(anyhow!("git stash {index} is no longer the selected stash"));
+    }
+    Ok(())
+}
+
 pub fn save_stash(workspace_root: &Path, message: &str) -> anyhow::Result<String> {
     save_stash_with_short_hash_length(
         workspace_root,
@@ -1122,26 +1137,43 @@ pub fn save_stash_with_user_config_option(
     Ok(short_oid(&oid.to_string(), short_hash_length))
 }
 
-pub fn apply_stash(workspace_root: &Path, index: usize) -> anyhow::Result<()> {
+/// Stash indices shift whenever a stash is added or removed, so callers acting on a listed stash
+/// pass its (possibly short) oid as `expected_oid`.
+pub fn apply_stash(
+    workspace_root: &Path,
+    index: usize,
+    expected_oid: Option<&str>,
+) -> anyhow::Result<()> {
     let mut repo = Repository::discover(workspace_root)?;
     if repo.workdir().is_none() {
         return Err(anyhow!("bare repositories do not expose a worktree"));
     }
+    ensure_stash_matches(&mut repo, index, expected_oid)?;
     repo.stash_apply(index, None)?;
     Ok(())
 }
 
-pub fn pop_stash(workspace_root: &Path, index: usize) -> anyhow::Result<()> {
+pub fn pop_stash(
+    workspace_root: &Path,
+    index: usize,
+    expected_oid: Option<&str>,
+) -> anyhow::Result<()> {
     let mut repo = Repository::discover(workspace_root)?;
     if repo.workdir().is_none() {
         return Err(anyhow!("bare repositories do not expose a worktree"));
     }
+    ensure_stash_matches(&mut repo, index, expected_oid)?;
     repo.stash_pop(index, None)?;
     Ok(())
 }
 
-pub fn drop_stash(workspace_root: &Path, index: usize) -> anyhow::Result<()> {
+pub fn drop_stash(
+    workspace_root: &Path,
+    index: usize,
+    expected_oid: Option<&str>,
+) -> anyhow::Result<()> {
     let mut repo = Repository::discover(workspace_root)?;
+    ensure_stash_matches(&mut repo, index, expected_oid)?;
     repo.stash_drop(index)?;
     Ok(())
 }
@@ -1391,6 +1423,7 @@ pub fn stage_worktree_hunk(
     let (repo, worktree) = discover_worktree_repository(workspace_root)?;
     let relative = worktree.relative_path(path)?;
     ensure_index_path_not_conflicted(&repo, &relative, "stage git hunk for")?;
+    ensure_index_text_is_utf8(&repo, &relative)?;
     let base_text = index_text_for_path(&repo, &relative)?;
     let base_text = base_text.unwrap_or_default();
     let staged_text = apply_hunk_to_old_text(
@@ -1420,6 +1453,8 @@ pub fn unstage_staged_hunk(
     let (repo, worktree) = discover_worktree_repository(workspace_root)?;
     let relative = worktree.relative_path(path)?;
     ensure_index_path_not_conflicted(&repo, &relative, "unstage git hunk for")?;
+    ensure_index_text_is_utf8(&repo, &relative)?;
+    ensure_head_text_is_utf8(&repo, &relative)?;
     let head_text = head_text_for_path(&repo, &relative)?;
     let staged_text = index_text_for_path(&repo, &relative)?.unwrap_or_default();
     let updated_index_text = apply_hunk_to_new_text(
@@ -1449,6 +1484,7 @@ pub fn discard_worktree_hunk(
     let (repo, worktree) = discover_worktree_repository(workspace_root)?;
     let relative = worktree.relative_path(path)?;
     ensure_index_path_not_conflicted(&repo, &relative, "discard git hunk for")?;
+    ensure_index_text_is_utf8(&repo, &relative)?;
     let base_text = index_text_for_path(&repo, &relative)?;
     let base_missing = base_text.is_none();
     let base_text = base_text.unwrap_or_default();
@@ -1494,7 +1530,7 @@ pub fn stage_paths<'a>(
 
     let mut index = repo.index()?;
     for relative in &targets {
-        if worktree.absolute_path(relative).exists() {
+        if worktree_entry_exists(&worktree.absolute_path(relative)) {
             index.add_path(relative)?;
         } else if index.get_path(relative, 0).is_some() {
             index.remove_path(relative)?;
@@ -1504,6 +1540,11 @@ pub fn stage_paths<'a>(
 
     index.write()?;
     Ok(())
+}
+
+/// Unlike `Path::exists`, this counts a symlink whose target is missing.
+fn worktree_entry_exists(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok()
 }
 
 fn status_matched_paths(
@@ -1706,7 +1747,16 @@ pub fn discard_paths<'a>(
         repo.checkout_head(Some(&mut checkout))?;
     }
 
+    let head_tree = head.as_ref().and_then(|head| head.peel_to_tree().ok());
     for relative in plan.remove {
+        // A file staged as deleted and then recreated is planned for both, and was just restored.
+        let restored_from_head = plan.checkout.contains(&relative)
+            && head_tree
+                .as_ref()
+                .is_some_and(|tree| tree.get_path(&relative).is_ok());
+        if restored_from_head {
+            continue;
+        }
         remove_worktree_path(&worktree.absolute_path(&relative))?;
     }
 
@@ -1732,6 +1782,35 @@ fn index_text_for_path(repo: &Repository, relative: &Path) -> anyhow::Result<Opt
     };
     let blob = repo.find_blob(entry.id)?;
     Ok(Some(String::from_utf8_lossy(blob.content()).into_owned()))
+}
+
+// Hunk operations write the whole text back, so a lossy decode would corrupt untouched lines.
+fn ensure_index_text_is_utf8(repo: &Repository, relative: &Path) -> anyhow::Result<()> {
+    let index = repo.index()?;
+    match index.get_path(relative, 0) {
+        Some(entry) => ensure_blob_is_utf8(repo, entry.id, relative),
+        None => Ok(()),
+    }
+}
+
+fn ensure_head_text_is_utf8(repo: &Repository, relative: &Path) -> anyhow::Result<()> {
+    let Ok(head_tree) = repo.head().and_then(|head| head.peel_to_tree()) else {
+        return Ok(());
+    };
+    match head_tree.get_path(relative) {
+        Ok(entry) => ensure_blob_is_utf8(repo, entry.id(), relative),
+        Err(_) => Ok(()),
+    }
+}
+
+fn ensure_blob_is_utf8(repo: &Repository, id: Oid, relative: &Path) -> anyhow::Result<()> {
+    let blob = repo.find_blob(id)?;
+    if std::str::from_utf8(blob.content()).is_err() {
+        let label =
+            git_path_label_from_path(relative).unwrap_or_else(|| "selected file".to_owned());
+        anyhow::bail!("{label} is not valid UTF-8; stage, unstage or discard the whole file");
+    }
+    Ok(())
 }
 
 fn write_index_text(repo: &Repository, relative: &Path, text: &str) -> anyhow::Result<()> {
@@ -1762,7 +1841,7 @@ fn default_index_entry(relative: &Path) -> IndexEntry {
 }
 
 fn remove_worktree_path(path: &Path) -> anyhow::Result<()> {
-    let Ok(metadata) = fs::metadata(path) else {
+    let Ok(metadata) = fs::symlink_metadata(path) else {
         return Ok(());
     };
     if metadata.is_dir() {

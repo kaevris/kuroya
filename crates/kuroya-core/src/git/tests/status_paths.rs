@@ -948,6 +948,107 @@ fn discard_path_restores_modified_file_from_head() {
 }
 
 #[test]
+fn discard_path_restores_file_recreated_after_staged_deletion() {
+    let root = canonical_test_temp_dir().join(format!(
+        "kuroya-discard-recreated-{}-{}",
+        std::process::id(),
+        unique_suffix()
+    ));
+    fs::create_dir_all(&root).unwrap();
+    let repo = Repository::init(&root).unwrap();
+    let path = root.join("tracked.txt");
+    fs::write(&path, "original\n").unwrap();
+    commit_all(&repo, "initial");
+    fs::remove_file(&path).unwrap();
+    stage_path(&root, &path).unwrap();
+    fs::write(&path, "recreated\n").unwrap();
+
+    discard_path(&root, &path).unwrap();
+
+    assert_eq!(
+        fs::read_to_string(&path).unwrap().replace("\r\n", "\n"),
+        "original\n"
+    );
+    assert!(GitSnapshot::scan(&root).entries().is_empty());
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn discard_path_removes_staged_added_file_with_later_edits() {
+    let root = canonical_test_temp_dir().join(format!(
+        "kuroya-discard-added-edited-{}-{}",
+        std::process::id(),
+        unique_suffix()
+    ));
+    fs::create_dir_all(&root).unwrap();
+    let repo = Repository::init(&root).unwrap();
+    fs::write(root.join("tracked.txt"), "original\n").unwrap();
+    commit_all(&repo, "initial");
+    let path = root.join("new.txt");
+    fs::write(&path, "new\n").unwrap();
+    stage_path(&root, &path).unwrap();
+    fs::write(&path, "new\nedited\n").unwrap();
+
+    discard_path(&root, &path).unwrap();
+
+    assert!(!path.exists());
+    assert!(GitSnapshot::scan(&root).entries().is_empty());
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn stage_path_keeps_symlink_with_missing_target() {
+    let root = canonical_test_temp_dir().join(format!(
+        "kuroya-stage-broken-symlink-{}-{}",
+        std::process::id(),
+        unique_suffix()
+    ));
+    fs::create_dir_all(&root).unwrap();
+    let repo = Repository::init(&root).unwrap();
+    fs::write(root.join("target.txt"), "target\n").unwrap();
+    let link = root.join("link");
+    std::os::unix::fs::symlink("target.txt", &link).unwrap();
+    commit_all(&repo, "initial");
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink("missing.txt", &link).unwrap();
+
+    stage_path(&root, &link).unwrap();
+
+    let index = Repository::open(&root).unwrap().index().unwrap();
+    let entry = index.get_path(Path::new("link"), 0).unwrap();
+    assert_eq!(entry.mode, 0o120000);
+    assert_eq!(
+        repo.find_blob(entry.id).unwrap().content(),
+        b"missing.txt".as_slice()
+    );
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn discard_path_removes_untracked_symlink_with_missing_target() {
+    let root = canonical_test_temp_dir().join(format!(
+        "kuroya-discard-broken-symlink-{}-{}",
+        std::process::id(),
+        unique_suffix()
+    ));
+    fs::create_dir_all(&root).unwrap();
+    Repository::init(&root).unwrap();
+    let link = root.join("link");
+    std::os::unix::fs::symlink("missing.txt", &link).unwrap();
+
+    discard_path(&root, &link).unwrap();
+
+    assert!(fs::symlink_metadata(&link).is_err());
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn discard_path_removes_untracked_file() {
     let root = canonical_test_temp_dir().join(format!(
         "kuroya-discard-untracked-{}-{}",

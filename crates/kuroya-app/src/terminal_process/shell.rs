@@ -32,6 +32,7 @@ pub(super) fn configured_shell(shell_path: Option<&str>, shell_args: &[String]) 
             command.arg(arg);
         }
     }
+    set_terminal_env(&mut command);
     command
 }
 
@@ -42,10 +43,19 @@ pub(super) fn configured_process(
 ) -> CommandBuilder {
     let mut command = CommandBuilder::new(program);
     command.args(args);
+    set_terminal_env(&mut command);
     for (key, value) in env {
         command.env(key, value);
     }
     command
+}
+
+/// Apps started from a desktop launcher have no TERM to pass on.
+fn set_terminal_env(command: &mut CommandBuilder) {
+    if cfg!(not(windows)) {
+        command.env("TERM", "xterm-256color");
+        command.env("COLORTERM", "truecolor");
+    }
 }
 
 fn default_shell() -> CommandBuilder {
@@ -859,6 +869,25 @@ mod tests {
         );
         assert_eq!(command.get_env("RAW_ENV"), Some(OsStr::new(raw_env)));
         assert_eq!(command.get_env("RUST_BACKTRACE"), Some(OsStr::new("1")));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn configured_commands_set_terminal_type_unless_task_overrides_it() {
+        use std::ffi::OsStr;
+
+        let shell = configured_shell(None, &[]);
+        let task = configured_process("cargo", &[], &BTreeMap::new());
+        let overridden = configured_process(
+            "cargo",
+            &[],
+            &BTreeMap::from([("TERM".to_owned(), "dumb".to_owned())]),
+        );
+
+        assert_eq!(shell.get_env("TERM"), Some(OsStr::new("xterm-256color")));
+        assert_eq!(shell.get_env("COLORTERM"), Some(OsStr::new("truecolor")));
+        assert_eq!(task.get_env("TERM"), Some(OsStr::new("xterm-256color")));
+        assert_eq!(overridden.get_env("TERM"), Some(OsStr::new("dumb")));
     }
 
     #[test]

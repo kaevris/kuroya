@@ -181,7 +181,9 @@ impl TextBuffer {
     }
 
     pub fn extend_left(&mut self) {
-        self.extend_cursors(|_, selection| selection.cursor.saturating_sub(1));
+        self.extend_cursors(|buffer, selection| {
+            buffer.previous_grapheme_boundary(selection.cursor)
+        });
     }
 
     pub fn move_right(&mut self) {
@@ -194,7 +196,7 @@ impl TextBuffer {
     }
 
     pub fn extend_right(&mut self) {
-        self.extend_cursors(|buffer, selection| (selection.cursor + 1).min(buffer.len_chars()));
+        self.extend_cursors(|buffer, selection| buffer.next_grapheme_boundary(selection.cursor));
     }
 
     pub fn move_word_left(&mut self) {
@@ -964,6 +966,26 @@ mod tests {
         assert_eq!(buffer.selections(), &[Selection::caret(3)]);
         buffer.move_right();
         assert_eq!(buffer.selections(), &[Selection::caret(5)]);
+    }
+
+    #[test]
+    fn extend_steps_over_crlf_and_grapheme_clusters() {
+        let mut buffer = buffer_with("a\r\nb");
+        buffer.set_single_cursor(1);
+        buffer.extend_right();
+        assert_eq!(buffer.selected_text().as_deref(), Some("\r\n"));
+        assert!(buffer.delete_selection_ranges());
+        assert_eq!(buffer.text(), "ab");
+
+        let mut buffer = buffer_with("a\r\nb");
+        buffer.set_single_cursor(3);
+        buffer.extend_left();
+        assert_eq!(buffer.selected_text().as_deref(), Some("\r\n"));
+
+        let mut buffer = buffer_with(&format!("a{FAMILY}b"));
+        buffer.set_single_cursor(1);
+        buffer.extend_right();
+        assert_eq!(buffer.selected_text().as_deref(), Some(FAMILY));
     }
 
     #[test]

@@ -259,7 +259,7 @@ impl TerminalPane {
         self.session_can_receive_terminal_input(target)
     }
 
-    fn clear_terminal_input_selection_state(&mut self) {
+    pub(super) fn clear_terminal_input_selection_state(&mut self) {
         self.selected_session_id = None;
         self.selected_text = None;
         self.selection_drag = None;
@@ -1191,9 +1191,12 @@ impl TerminalPane {
         let (_, cols) = screen.size();
         let (row, col) = screen.cursor_position();
         let cursor = super::TerminalCellPosition { row, col };
-        let Some(input) = terminal_alt_click_cursor_input(cursor, target, cols) else {
+        let Some(mut input) = terminal_alt_click_cursor_input(cursor, target, cols) else {
             return;
         };
+        if screen.application_cursor() {
+            input = input.replace("\x1b[", "\x1bO");
+        }
         self.send_input_to_action_target(action_target, input, true);
     }
 

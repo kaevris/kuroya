@@ -3,6 +3,7 @@ use super::status::status_entries;
 use super::{
     DEFAULT_GIT_COMMIT_SHORT_HASH_LENGTH, GitChangeStage, GitSmartCommitChanges,
     MAX_GIT_COMMIT_SHORT_HASH_LENGTH, MIN_GIT_COMMIT_SHORT_HASH_LENGTH, short_oid,
+    worktree_entry_exists,
 };
 use anyhow::{Context, anyhow};
 use git2::{Oid, Repository, RepositoryState, Signature, Status, StatusOptions};
@@ -374,7 +375,7 @@ fn stage_smart_commit_changes(
 
     let mut index = repo.index()?;
     for relative in paths {
-        if worktree.absolute_path(&relative).exists() {
+        if worktree_entry_exists(&worktree.absolute_path(&relative)) {
             index.add_path(&relative)?;
         } else {
             index.remove_path(&relative)?;

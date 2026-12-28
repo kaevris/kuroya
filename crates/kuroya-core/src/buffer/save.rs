@@ -1,5 +1,5 @@
 use super::text::rope_slice_text;
-use super::{TextBuffer, TextEdit};
+use super::{Selection, TextBuffer, TextEdit};
 use std::{borrow::Cow, cmp::Ordering};
 
 impl TextBuffer {
@@ -24,10 +24,26 @@ impl TextBuffer {
             return false;
         }
 
-        self.apply_transaction(vec![TextEdit {
+        // Cleanup only changes the ends of lines and of the file, so every cursor
+        // keeps its line and column.
+        let target = TextBuffer::from_text(self.id, None, cleaned.clone());
+        let moved = |char_idx: usize| {
+            let position = self.char_position(char_idx);
+            target.line_column_to_char(position.line, position.column)
+        };
+        let selections_after = self
+            .selections
+            .iter()
+            .map(|selection| Selection {
+                anchor: moved(selection.anchor),
+                cursor: moved(selection.cursor),
+            })
+            .collect();
+        let edit = TextEdit {
             range: 0..self.len_chars(),
             inserted: cleaned,
-        }])
+        };
+        self.apply_normalized_transaction_with_selections(vec![edit], selections_after)
     }
 
     fn cleaned_text_for_save(

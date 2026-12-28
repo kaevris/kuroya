@@ -298,10 +298,16 @@ pub(crate) fn run_pty(
     tx_output: Sender<TerminalEvent>,
     repaint_context: Option<Context>,
 ) -> anyhow::Result<()> {
+    let is_process_launch = matches!(launch, TerminalLaunch::Process { .. });
+    // portable-pty falls back to the home directory when the cwd is missing, so a
+    // task would silently run its command in the wrong place.
+    if is_process_launch && !cwd.is_dir() {
+        anyhow::bail!("working directory not found: {}", cwd.display());
+    }
+
     let pty_system = native_pty_system();
     let pair = pty_system.openpty(initial_size)?;
 
-    let is_process_launch = matches!(launch, TerminalLaunch::Process { .. });
     let mut cmd = match launch {
         TerminalLaunch::Shell {
             shell_path,
@@ -407,7 +413,10 @@ pub(crate) fn run_pty(
                 }
             }
         }
-        if !writer_close_requested.load(Ordering::SeqCst) {
+        // The close flag belongs to the session, which may already be running its next
+        // shell, and the pid of a finished child may have been reused.
+        if !terminal_command_writer_should_stop(&writer_close_requested, &writer_terminal_finished)
+        {
             writer_close_requested.store(true, Ordering::SeqCst);
             let _ = child_killer.kill();
         }
@@ -1299,6 +1308,76 @@ mod tests {
             Err(TryRecvError::Disconnected) => panic!("terminal event queue disconnected"),
         }
         assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+    }
+
+    #[test]
+    fn terminal_process_launch_fails_when_working_directory_is_missing() {
+        let missing = std::env::temp_dir().join(format!(
+            "kuroya-terminal-missing-cwd-{}",
+            std::process::id()
+        ));
+        let (_tx_command, rx_command) = unbounded();
+        let (_tx_close, rx_close) = bounded(1);
+        let (tx_output, rx_output) = unbounded();
+
+        let error = super::run_pty(
+            missing,
+            terminal_test_pty_size(24, 80),
+            super::TerminalLaunch::Process {
+                program: "cargo".to_owned(),
+                args: vec!["--version".to_owned()],
+                env: Default::default(),
+            },
+            false,
+            rx_command,
+            rx_close,
+            std::sync::Arc::new(AtomicBool::new(false)),
+            tx_output,
+            None,
+        )
+        .expect_err("a task must not run outside its working directory");
+
+        assert!(error.to_string().contains("working directory not found"));
+        assert!(rx_output.try_recv().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminal_natural_exit_does_not_mark_session_close_requested() {
+        let (tx_command, rx_command) = unbounded();
+        let (tx_close, rx_close) = bounded(1);
+        let (tx_output, _rx_output) = unbounded();
+        let close_requested = std::sync::Arc::new(AtomicBool::new(false));
+
+        super::run_pty(
+            std::env::temp_dir(),
+            terminal_test_pty_size(24, 80),
+            super::TerminalLaunch::Process {
+                program: "/bin/sh".to_owned(),
+                args: vec!["-c".to_owned(), "exit 0".to_owned()],
+                env: Default::default(),
+            },
+            false,
+            rx_command,
+            rx_close,
+            std::sync::Arc::clone(&close_requested),
+            tx_output,
+            None,
+        )
+        .expect("process should run");
+        drop(tx_command);
+        drop(tx_close);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::sync::Arc::strong_count(&close_requested) > 1 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "terminal threads should stop after the process exits"
+            );
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        assert!(!close_requested.load(Ordering::SeqCst));
     }
 
     #[cfg(windows)]

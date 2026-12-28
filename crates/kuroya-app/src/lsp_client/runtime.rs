@@ -17,7 +17,7 @@ use super::{
     },
     stderr_log::{LSP_STDERR_STATUS_TAIL_CHARS, LspStderrLog},
     watched_files::LspWatchedFilesState,
-    wire::{LspMessageReadBuffer, read_message, write_message},
+    wire::{spawn_message_reader, write_message},
 };
 use crate::lsp_ui_events::LspServerResultTarget;
 use crate::ui_event_channel::Sender;
@@ -63,7 +63,7 @@ pub(super) async fn run_lsp_client(
     let Some(StartedLspClient {
         child,
         mut writer,
-        mut reader,
+        reader,
         sync_kind,
     }) = start_lsp_process(
         &config,
@@ -85,7 +85,7 @@ pub(super) async fn run_lsp_client(
     let mut pending_requests = PendingLspRequests::default();
     let mut command_queue = LspClientCommandQueue::default();
     let mut sync_state = DocumentSyncState::new(sync_kind);
-    let mut read_buffer = LspMessageReadBuffer::default();
+    let mut messages = spawn_message_reader(reader);
     let mut shutdown_signal_closed = false;
     let mut unexpected_exit: Option<io::Result<ExitStatus>> = None;
 
@@ -150,7 +150,8 @@ pub(super) async fn run_lsp_client(
                     break LspClientStopReason::Unexpected;
                 }
             }
-            message = read_message(&mut reader, &mut read_buffer) => {
+            message = messages.recv() => {
+                let message = message.unwrap_or(Ok(None));
                 let kept_running = time::timeout(
                     LSP_STDIN_WRITE_TIMEOUT,
                     handle_lsp_read_result(

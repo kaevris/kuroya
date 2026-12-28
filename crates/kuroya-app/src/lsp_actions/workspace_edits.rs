@@ -7,7 +7,7 @@ use crate::{
     path_display::{DISPLAY_PATH_LABEL_MAX_CHARS, sanitized_display_label_cow},
     workspace_trust::workspace_path_contains_lexically,
 };
-use kuroya_core::{BufferId, LspTextEdit, TextEdit as BufferTextEdit};
+use kuroya_core::{BufferId, LspTextEdit, Selection, TextBuffer, TextEdit as BufferTextEdit};
 use std::{
     borrow::Cow,
     collections::BTreeMap,
@@ -142,8 +142,12 @@ impl KuroyaApp {
                         outcome.open_failed += 1;
                         continue;
                     };
+                    let selection = selection_after_replaced_lines(buffer, &edits);
                     let changed = buffer.apply_edits(edits);
                     if changed {
+                        if let Some(selection) = selection {
+                            buffer.set_selections([selection]);
+                        }
                         self.mark_buffer_changed(id);
                         outcome.open_changed += 1;
                     }
@@ -231,6 +235,101 @@ impl KuroyaApp {
 
         (outcome, prepared_edits)
     }
+}
+
+/// Formatters often replace the whole file with one edit. The buffer would put a
+/// cursor inside that edit at its end, so this finds where the cursor belongs.
+fn selection_after_replaced_lines(
+    buffer: &TextBuffer,
+    edits: &[BufferTextEdit],
+) -> Option<Selection> {
+    let [selection] = buffer.selections() else {
+        return None;
+    };
+    let anchor = position_after_replaced_lines(buffer, edits, selection.anchor);
+    let cursor = position_after_replaced_lines(buffer, edits, selection.cursor);
+    if !anchor.1 && !cursor.1 {
+        return None;
+    }
+    Some(Selection {
+        anchor: anchor.0,
+        cursor: cursor.0,
+    })
+}
+
+/// Returns the new position and whether it was inside a replaced block of lines.
+/// `edits` must be sorted and must not overlap.
+fn position_after_replaced_lines(
+    buffer: &TextBuffer,
+    edits: &[BufferTextEdit],
+    position: usize,
+) -> (usize, bool) {
+    let mut inserted = 0usize;
+    let mut removed = 0usize;
+    for edit in edits {
+        let (start, end) = (edit.range.start, edit.range.end);
+        if position < start {
+            break;
+        }
+        if start < end && position <= end {
+            let new_start = start + inserted - removed;
+            let old_text = buffer.text_range(start..end).unwrap_or_default();
+            if !old_text.contains('\n') {
+                return (new_start + edit.inserted.chars().count(), false);
+            }
+            let offset = offset_in_replaced_lines(&old_text, &edit.inserted, position - start);
+            return (new_start + offset, true);
+        }
+        inserted += edit.inserted.chars().count();
+        removed += end - start;
+    }
+    (position + inserted - removed, false)
+}
+
+/// Follows unchanged text at both ends of the replacement, and otherwise keeps
+/// the line and column.
+fn offset_in_replaced_lines(old_text: &str, new_text: &str, offset: usize) -> usize {
+    let same_start = old_text
+        .chars()
+        .zip(new_text.chars())
+        .take_while(|(old, new)| old == new)
+        .count();
+    if offset <= same_start {
+        return offset;
+    }
+    let old_len = old_text.chars().count();
+    let new_len = new_text.chars().count();
+    let same_end = old_text
+        .chars()
+        .rev()
+        .zip(new_text.chars().rev())
+        .take_while(|(old, new)| old == new)
+        .count()
+        .min(old_len.min(new_len) - same_start);
+    let from_end = old_len.saturating_sub(offset);
+    if from_end <= same_end {
+        return new_len - from_end;
+    }
+
+    let mut line = 0usize;
+    let mut column = 0usize;
+    for ch in old_text.chars().take(offset) {
+        if ch == '\n' {
+            line += 1;
+            column = 0;
+        } else {
+            column += 1;
+        }
+    }
+    let mut line_start = 0usize;
+    for (index, text) in new_text.split('\n').enumerate() {
+        if index == line {
+            let content_len = text.trim_end_matches('\r').chars().count();
+            return line_start + column.min(content_len);
+        }
+        line_start += text.chars().count() + 1;
+    }
+    new_len
 }
 
 fn lsp_workspace_edit_no_edits_status(label: &str) -> String {
@@ -499,6 +598,43 @@ mod tests {
             app.status,
             "Disk edit: changed 0 open buffers, failed 1 open buffers"
         );
+    }
+
+    #[test]
+    fn replacing_the_whole_file_keeps_the_cursor_on_its_line() {
+        let root = PathBuf::from("workspace");
+        let path = root.join("main.py");
+        let mut app = app_for_test(root);
+        let whole_file_edit = LspTextEdit {
+            path: path.clone(),
+            start_line: 1,
+            start_column: 1,
+            end_line: 5,
+            end_column: 1,
+            new_text: "a = 1\nb = 2\nc = 3\nd = 4\n".to_owned(),
+        };
+        // Cursor before, then after: file start, changed line, unchanged last line.
+        for (id, before, after) in [
+            (7, (0, 0), (0, 0)),
+            (8, (1, 3), (1, 3)),
+            (9, (3, 2), (3, 2)),
+        ] {
+            let mut buffer =
+                TextBuffer::from_text(id, Some(path.clone()), "a=1\nb=2\nc=3\nd = 4\n".to_owned());
+            buffer.set_single_cursor(buffer.line_column_to_char(before.0, before.1));
+            app.buffers.clear();
+            app.buffers.push(buffer);
+
+            let outcome = app.apply_lsp_workspace_edits(vec![whole_file_edit.clone()], "Format");
+
+            assert_eq!(outcome.open_changed, 1);
+            let buffer = app.buffer(id).expect("buffer");
+            assert_eq!(buffer.text(), "a = 1\nb = 2\nc = 3\nd = 4\n");
+            let expected = buffer.line_column_to_char(after.0, after.1);
+            assert_eq!(buffer.selections().len(), 1);
+            assert_eq!(buffer.selections()[0].cursor, expected);
+            assert_eq!(buffer.selections()[0].anchor, expected);
+        }
     }
 
     fn assert_safe_status_text(status: &str) {

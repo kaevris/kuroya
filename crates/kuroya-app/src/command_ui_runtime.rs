@@ -675,6 +675,21 @@ mod tests {
     }
 
     #[test]
+    fn cycle_theme_updates_the_open_settings_panel_draft() {
+        let root = temp_root("cycle-theme-draft-sync");
+        let mut app = app_for_test(root, EditorSettings::default());
+        app.settings_panel_open = true;
+        app.settings_panel_draft.font_size = 19.0;
+        let previous_theme = app.settings.theme.clone();
+
+        assert!(app.run_ui_command(&Command::CycleTheme));
+
+        assert_ne!(app.settings.theme, previous_theme);
+        assert_eq!(app.settings_panel_draft.theme, app.settings.theme);
+        assert_eq!(app.settings_panel_draft.font_size, 19.0);
+    }
+
+    #[test]
     fn toggle_vim_mode_does_not_apply_or_save_app_state_when_settings_save_fails() {
         let root = temp_root("vim-toggle-settings-save-fail");
         std::fs::create_dir_all(&root).unwrap();

@@ -29,6 +29,7 @@ use crate::{
     path_display::sanitized_display_label_cow,
     persistence::{BufferViewState, PaneBufferViewState, PersistedSession, SkippedRecoveredBuffer},
     persistence_session::normalize_persisted_session_paths_for_restore,
+    persistence_storage::session_path,
     project_search_state::{MAX_PROJECT_SEARCH_RECENT_QUERIES, normalize_recent_project_searches},
     quick_open::{
         MAX_QUICK_OPEN_QUERY_MEMORY, MAX_QUICK_OPEN_RECENT_FILES,
@@ -57,8 +58,9 @@ use std::{
     collections::{HashMap, HashSet},
     ffi::OsStr,
     fmt::Write as _,
-    mem,
+    fs, mem,
     path::{Component, Path, PathBuf},
+    time::SystemTime,
 };
 
 mod panes;
@@ -78,6 +80,7 @@ impl KuroyaApp {
         if self.has_keybinding_capture_in_progress() && !self.cancel_keybinding_capture() {
             return;
         }
+        let session_saved_at = file_modified_at(&session_path(&self.workspace.root));
         self.clear_session_restore_runtime_state();
         if !restore_session_workspace_root_matches(&self.workspace.root, &session.workspace_root) {
             clear_restore_path_state(&mut session);
@@ -339,6 +342,12 @@ impl KuroyaApp {
                 }
             }
             self.buffers.push(buffer);
+            if path
+                .as_deref()
+                .is_some_and(|path| file_modified_after(path, session_saved_at))
+            {
+                self.mark_buffer_changed_on_disk(id);
+            }
             self.spawn_diagnostics_for(id);
             if path.is_some() {
                 self.notify_lsp_open(id);
@@ -590,6 +599,16 @@ pub(crate) fn restore_session_workspace_root_matches(
     session_root: &Path,
 ) -> bool {
     session_root.as_os_str().is_empty() || trusted_workspace_paths_match(current_root, session_root)
+}
+
+fn file_modified_at(path: &Path) -> Option<SystemTime> {
+    fs::metadata(path).ok()?.modified().ok()
+}
+
+fn file_modified_after(path: &Path, saved_at: Option<SystemTime>) -> bool {
+    file_modified_at(path)
+        .zip(saved_at)
+        .is_some_and(|(modified_at, saved_at)| modified_at > saved_at)
 }
 
 fn restored_session_status(restored_count: usize, skipped: &[SkippedRecoveredBuffer]) -> String {

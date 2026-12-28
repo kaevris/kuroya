@@ -330,7 +330,9 @@ impl KuroyaApp {
             });
 
         match action {
-            LspEnablePromptAction::Enable => self.enable_lsp_from_prompt(&prompt.language),
+            LspEnablePromptAction::Enable => {
+                self.enable_lsp_from_prompt(&prompt.language);
+            }
             LspEnablePromptAction::Install => self.start_lsp_install_from_prompt(),
             LspEnablePromptAction::NotNow => self.decline_lsp_enable_prompt(&prompt.language),
             LspEnablePromptAction::None => {}
@@ -432,8 +434,9 @@ impl KuroyaApp {
                     .retain(|client_key| lsp_client_key_language(client_key) != language);
                 self.lsp_restart_attempts
                     .retain(|client_key, _| lsp_client_key_language(client_key) != language);
-                self.enable_lsp_from_prompt(language);
-                self.status = lsp_install_enabled_status(display_name);
+                if self.enable_lsp_from_prompt(language) {
+                    self.status = lsp_install_enabled_status(display_name);
+                }
             }
             Err(failure) => {
                 self.status = lsp_install_failure_status(display_name, &failure);
@@ -441,7 +444,8 @@ impl KuroyaApp {
         }
     }
 
-    fn enable_lsp_from_prompt(&mut self, language: &str) {
+    /// Returns whether the change was saved. If not, the status says why.
+    fn enable_lsp_from_prompt(&mut self, language: &str) -> bool {
         if let Some(entry) = self
             .settings
             .lsp_servers
@@ -456,13 +460,15 @@ impl KuroyaApp {
         self.settings_panel_draft.lsp_servers = self.settings.lsp_servers.clone();
         self.lsp_enable_prompt = None;
         let path = crate::workspace_state::settings_path(&self.workspace.root);
-        self.status = match self.settings.save(&path) {
+        let saved = self.settings.save(&path);
+        self.status = match &saved {
             Ok(()) => format!("{language} LSP enabled"),
             Err(error) => format!("{language} LSP enabled, but settings were not saved: {error}"),
         };
         if let Some(id) = self.active {
             self.ensure_lsp_clients_for_buffer(id);
         }
+        saved.is_ok()
     }
 
     fn decline_lsp_enable_prompt(&mut self, language: &str) {

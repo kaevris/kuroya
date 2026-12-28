@@ -1,4 +1,6 @@
-use crate::lsp_text_positions::lsp_one_based_utf16_position_to_buffer_char;
+use crate::lsp_text_positions::{
+    lsp_line_content_utf16_len, lsp_one_based_utf16_position_to_buffer_char,
+};
 use kuroya_core::{LspDocumentHighlight, LspTextEdit, TextBuffer, TextEdit as BufferTextEdit};
 use std::{ops::Range, path::Path};
 
@@ -47,8 +49,22 @@ pub(crate) fn buffer_text_edits_from_lsp(
 fn lsp_text_edit_to_buffer_range(buffer: &TextBuffer, edit: &LspTextEdit) -> Option<Range<usize>> {
     let start =
         lsp_one_based_utf16_position_to_buffer_char(buffer, edit.start_line, edit.start_column)?;
-    let end = lsp_one_based_utf16_position_to_buffer_char(buffer, edit.end_line, edit.end_column)?;
+    let end = lsp_text_edit_end_to_buffer_char(buffer, edit)?;
     (start <= end).then_some(start..end)
+}
+
+/// Servers that replace a whole line or file often send an end past the text,
+/// which means the end of that line or file.
+fn lsp_text_edit_end_to_buffer_char(buffer: &TextBuffer, edit: &LspTextEdit) -> Option<usize> {
+    let line = edit.end_line.checked_sub(1)?;
+    let utf16_column = edit.end_column.checked_sub(1)?;
+    if line >= buffer.len_lines() {
+        return Some(buffer.len_chars());
+    }
+    if utf16_column > lsp_line_content_utf16_len(buffer, line)? {
+        return Some(buffer.line_content_end_char(line));
+    }
+    lsp_one_based_utf16_position_to_buffer_char(buffer, edit.end_line, edit.end_column)
 }
 
 fn sort_buffer_edits_by_range_and_reject_overlaps(edits: &mut [BufferTextEdit]) -> bool {
@@ -165,5 +181,23 @@ mod tests {
         .unwrap();
 
         assert_eq!(edited, "use a;\r\nuse b;\r\nfn a() {}\r\nfn b() {}\r\n");
+    }
+
+    #[test]
+    fn lsp_edits_that_end_past_the_text_stop_at_the_end_of_it() {
+        let edited = |end_line, end_column| {
+            let edit = LspTextEdit {
+                path: "main.py".into(),
+                start_line: 1,
+                start_column: 1,
+                end_line,
+                end_column,
+                new_text: "a = 1".to_owned(),
+            };
+            super::apply_lsp_edits_to_text("main.py".as_ref(), "a=1\nb=2".to_owned(), &[edit])
+        };
+
+        assert_eq!(edited(3, 1).as_deref(), Some("a = 1"));
+        assert_eq!(edited(1, 1000).as_deref(), Some("a = 1\nb=2"));
     }
 }

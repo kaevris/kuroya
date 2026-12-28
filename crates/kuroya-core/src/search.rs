@@ -1491,12 +1491,17 @@ fn search_text_line(
     search: &mut TextLineSearch<'_, '_>,
 ) -> LineMatchScan {
     let mut column_counter = SearchLineColumnCounter::new(line);
+    let bom_len = match search.line_needle {
+        LineSearchNeedle::Regex(regex) if line_idx == 0 => regex_skipped_bom_len(line, regex),
+        _ => 0,
+    };
     for_each_line_match_with_cancel(
-        line,
+        &line[bom_len..],
         search.line_needle,
         search.whole_word,
         search.is_cancelled,
         |byte_col| {
+            let byte_col = byte_col.saturating_add(bom_len);
             search.state.matches_since_cancel_check =
                 search.state.matches_since_cancel_check.saturating_add(1);
             if search.state.matches_since_cancel_check >= SEARCH_CANCEL_MATCH_INTERVAL {
@@ -1527,6 +1532,17 @@ fn search_text_line(
             true
         },
     )
+}
+
+/// Bytes of a leading UTF-8 BOM to leave out so `^` matches the first visible
+/// character, unless the pattern looks for the BOM itself.
+fn regex_skipped_bom_len(line: &str, regex: &Regex) -> usize {
+    const BOM: char = '\u{feff}';
+    if line.starts_with(BOM) && !regex.as_str().contains(BOM) {
+        BOM.len_utf8()
+    } else {
+        0
+    }
 }
 
 struct ProjectSearchLiveFileSearch<'a, 'needle> {

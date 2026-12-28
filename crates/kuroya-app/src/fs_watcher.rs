@@ -20,7 +20,7 @@ use std::{
         Arc, LazyLock, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 const FILE_WATCHER_CHANNEL_BOUND: usize = 4096;
@@ -28,7 +28,8 @@ const FILE_WATCHER_DRAIN_BUDGET: usize = 512;
 pub(crate) const SELF_WRITE_SUPPRESSION_WINDOW_MS: u64 = 750;
 const RECENT_APP_WRITE_CAPACITY: usize = 128;
 
-type RecentAppWrites = HashMap<WatcherPathKey, Instant>;
+type DiskStamp = Option<(u64, SystemTime)>;
+type RecentAppWrites = HashMap<WatcherPathKey, (Instant, DiskStamp)>;
 
 fn recent_app_writes() -> &'static Mutex<RecentAppWrites> {
     static RECENT_APP_WRITES: LazyLock<Mutex<RecentAppWrites>> =
@@ -56,19 +57,27 @@ fn record_recent_app_write(writes: &mut RecentAppWrites, path: &Path, now: Insta
     if writes.len() >= RECENT_APP_WRITE_CAPACITY {
         if let Some(oldest) = writes
             .iter()
-            .min_by_key(|(_, recorded)| **recorded)
+            .min_by_key(|(_, (recorded, _))| *recorded)
             .map(|(key, _)| key.clone())
         {
             writes.remove(&oldest);
         }
     }
-    writes.insert(watcher_path_key(path), now);
+    writes.insert(watcher_path_key(path), (now, disk_stamp(path)));
 }
 
 fn recent_app_write_recorded(writes: &RecentAppWrites, path: &Path, now: Instant) -> bool {
     writes
         .get(&watcher_path_key(path))
-        .is_some_and(|recorded| recent_app_write_within_window(*recorded, now))
+        .is_some_and(|(recorded, stamp)| {
+            // Another program may rewrite the file right after our save.
+            recent_app_write_within_window(*recorded, now) && *stamp == disk_stamp(path)
+        })
+}
+
+fn disk_stamp(path: &Path) -> DiskStamp {
+    let metadata = fs::metadata(path).ok()?;
+    Some((metadata.len(), metadata.modified().ok()?))
 }
 
 fn recent_app_write_within_window(recorded: Instant, now: Instant) -> bool {
@@ -79,7 +88,7 @@ fn recent_app_write_within_window(recorded: Instant, now: Instant) -> bool {
 }
 
 fn prune_expired_app_writes(writes: &mut RecentAppWrites, now: Instant) {
-    writes.retain(|_, recorded| recent_app_write_within_window(*recorded, now));
+    writes.retain(|_, (recorded, _)| recent_app_write_within_window(*recorded, now));
 }
 
 pub(crate) struct FileWatcher {

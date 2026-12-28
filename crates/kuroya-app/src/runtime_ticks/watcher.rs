@@ -340,6 +340,24 @@ mod tests {
     }
 
     #[test]
+    fn external_rewrite_right_after_app_write_is_still_an_external_change() {
+        let root = temp_workspace("rewrite-after-save");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("main.rs");
+        std::fs::write(&path, "saved by the app").unwrap();
+        note_app_write(&path);
+        assert!(external_change_paths(std::slice::from_ref(&path)).is_empty());
+
+        std::fs::write(&path, "rewritten by another program").unwrap();
+
+        assert_eq!(
+            external_change_paths(std::slice::from_ref(&path)),
+            vec![path]
+        );
+        drop(std::fs::remove_dir_all(root));
+    }
+
+    #[test]
     fn recent_app_settings_write_is_not_classified_as_settings_changed() {
         let root = temp_workspace("settings-self-write");
         std::fs::create_dir_all(&root).unwrap();

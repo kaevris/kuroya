@@ -1,5 +1,5 @@
 use crate::terminal_support::terminal_cell_size;
-use egui::{Key, Modifiers, MouseWheelUnit, Vec2};
+use egui::{Event, Key, Modifiers, MouseWheelUnit, Vec2};
 
 pub(super) fn wheel_scroll_rows(
     unit: MouseWheelUnit,
@@ -127,11 +127,43 @@ pub(super) fn terminal_copy_shortcut(key: Key, modifiers: Modifiers) -> bool {
     key == Key::C && modifiers.ctrl && modifiers.shift
 }
 
+/// egui-winit reports Ctrl+C and Ctrl+X as clipboard events instead of key events.
+pub(super) fn terminal_clipboard_event_input(
+    event: &Event,
+    modifiers: Modifiers,
+    copies_selection: bool,
+) -> Option<&'static str> {
+    if !modifiers.ctrl || modifiers.shift || modifiers.mac_cmd {
+        return None;
+    }
+
+    match event {
+        Event::Copy if !copies_selection => Some("\x03"),
+        Event::Cut => Some("\x18"),
+        _ => None,
+    }
+}
+
+pub(super) fn terminal_application_cursor_input(input: &'static str) -> &'static str {
+    match input {
+        "\x1b[A" => "\x1bOA",
+        "\x1b[B" => "\x1bOB",
+        "\x1b[C" => "\x1bOC",
+        "\x1b[D" => "\x1bOD",
+        "\x1b[H" => "\x1bOH",
+        "\x1b[F" => "\x1bOF",
+        _ => input,
+    }
+}
+
 #[inline]
 fn terminal_key_classification(key: Key) -> TerminalKeyClassification {
     match key {
         Key::Enter => TerminalKeyClassification::input("\r"),
-        Key::Backspace => TerminalKeyClassification::input("\x08"),
+        // Unix terminals erase on DEL, so ^H would end up inside password prompts.
+        Key::Backspace => {
+            TerminalKeyClassification::input(if cfg!(windows) { "\x08" } else { "\x7f" })
+        }
         Key::Insert => TerminalKeyClassification::input("\x1b[2~"),
         Key::Delete => TerminalKeyClassification::input("\x1b[3~"),
         Key::Tab => TerminalKeyClassification::input_with_shift("\t", "\x1b[Z"),
@@ -166,6 +198,8 @@ fn terminal_key_classification(key: Key) -> TerminalKeyClassification {
         Key::M => TerminalKeyClassification::ctrl_input("\r"),
         Key::N => TerminalKeyClassification::ctrl_input("\x0e"),
         Key::P => TerminalKeyClassification::ctrl_input("\x10"),
+        Key::Q => TerminalKeyClassification::ctrl_input("\x11"),
+        Key::R => TerminalKeyClassification::ctrl_input("\x12"),
         Key::U => TerminalKeyClassification::ctrl_input("\x15"),
         Key::W => TerminalKeyClassification::ctrl_input("\x17"),
         Key::Y => TerminalKeyClassification::ctrl_input("\x19"),
@@ -189,9 +223,10 @@ fn terminal_key_classification(key: Key) -> TerminalKeyClassification {
 #[cfg(test)]
 mod tests {
     use super::{
-        terminal_copy_shortcut, terminal_key_input, terminal_scroll_key_delta, wheel_scroll_rows,
+        terminal_application_cursor_input, terminal_clipboard_event_input, terminal_copy_shortcut,
+        terminal_key_input, terminal_scroll_key_delta, wheel_scroll_rows,
     };
-    use egui::{Key, Modifiers, MouseWheelUnit, vec2};
+    use egui::{Event, Key, Modifiers, MouseWheelUnit, vec2};
 
     #[test]
     fn wheel_scroll_rows_applies_scroll_sensitivity() {
@@ -303,6 +338,61 @@ mod tests {
         assert_eq!(terminal_key_input(Key::Pipe, ctrl), Some("\x1c"));
         assert_eq!(terminal_key_input(Key::CloseBracket, ctrl), Some("\x1d"));
         assert_eq!(terminal_key_input(Key::Minus, ctrl), Some("\x1f"));
+        assert_eq!(terminal_key_input(Key::Q, ctrl), Some("\x11"));
+        assert_eq!(terminal_key_input(Key::R, ctrl), Some("\x12"));
+    }
+
+    #[test]
+    fn terminal_ctrl_clipboard_events_send_control_characters() {
+        let ctrl = Modifiers::CTRL;
+        let ctrl_shift = Modifiers::CTRL.plus(Modifiers::SHIFT);
+
+        assert_eq!(
+            terminal_clipboard_event_input(&Event::Copy, ctrl, false),
+            Some("\x03")
+        );
+        assert_eq!(
+            terminal_clipboard_event_input(&Event::Cut, ctrl, false),
+            Some("\x18")
+        );
+        assert_eq!(
+            terminal_clipboard_event_input(&Event::Copy, ctrl, true),
+            None
+        );
+        assert_eq!(
+            terminal_clipboard_event_input(&Event::Copy, ctrl_shift, false),
+            None
+        );
+        assert_eq!(
+            terminal_clipboard_event_input(&Event::Copy, Modifiers::MAC_CMD, false),
+            None
+        );
+    }
+
+    #[test]
+    fn terminal_backspace_sends_platform_erase_character() {
+        let expected = if cfg!(windows) { "\x08" } else { "\x7f" };
+
+        assert_eq!(
+            terminal_key_input(Key::Backspace, Modifiers::NONE),
+            Some(expected)
+        );
+    }
+
+    #[test]
+    fn terminal_application_cursor_input_only_changes_cursor_keys() {
+        for (input, expected) in [
+            ("\x1b[A", "\x1bOA"),
+            ("\x1b[B", "\x1bOB"),
+            ("\x1b[C", "\x1bOC"),
+            ("\x1b[D", "\x1bOD"),
+            ("\x1b[H", "\x1bOH"),
+            ("\x1b[F", "\x1bOF"),
+            ("\x1b[3~", "\x1b[3~"),
+            ("\r", "\r"),
+        ] {
+            assert_eq!(terminal_application_cursor_input(input), expected);
+        }
     }
 
     #[test]

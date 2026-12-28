@@ -422,3 +422,28 @@ fn moving_and_duplicating_lines_keeps_crlf_line_endings() {
     assert_eq!(buffer.cursor_position().line, 3);
     assert_eq!(buffer.cursor_position().column, 2);
 }
+
+#[test]
+fn join_lines_keeps_words_apart_across_blank_lines() {
+    for text in ["alpha\n\n  beta", "alpha\n   \nbeta", "alpha\r\n\r\nbeta"] {
+        let mut buffer = TextBuffer::from_text(1, None, text.to_owned());
+        buffer.select_all();
+        assert!(buffer.join_lines());
+        assert_eq!(buffer.text(), "alpha beta");
+    }
+}
+
+#[test]
+fn moving_lines_across_the_final_newline_does_not_add_lines() {
+    let mut down = TextBuffer::from_text(1, None, "a\nb\n".to_owned());
+    down.set_single_cursor(down.line_column_to_char(1, 0));
+    assert!(down.move_lines_down());
+    assert_eq!(down.text(), "a\n\nb");
+    assert_eq!(down.cursor_position().line, 2);
+    assert!(!down.move_lines_down());
+
+    let mut up = TextBuffer::from_text(1, None, "a\nb\n".to_owned());
+    up.set_single_cursor(up.len_chars());
+    assert!(up.move_lines_up());
+    assert_eq!(up.text(), "a\n\nb");
+}

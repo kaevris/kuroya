@@ -1920,6 +1920,34 @@ fn project_search_regex_supports_pattern_syntax() {
 }
 
 #[test]
+fn project_search_regex_line_start_matches_after_utf8_bom() {
+    let root = search_fixture(
+        "regex-bom",
+        &[("src/app.cs", "\u{feff}using System;\nusing Other;\n")],
+    );
+    let index = ProjectIndex::rebuild(&root, 40_000);
+    let positions = |query: &str| {
+        search_project(
+            &index,
+            &SearchOptions {
+                query: query.to_owned(),
+                regex: true,
+                ..SearchOptions::default()
+            },
+        )
+        .matches
+        .iter()
+        .map(|result| (result.line, result.column))
+        .collect::<Vec<_>>()
+    };
+
+    // The BOM stays in the open buffer, so it still counts as a column.
+    assert_eq!(positions("^using"), vec![(1, 2), (2, 1)]);
+    assert_eq!(positions("^\u{feff}using"), vec![(1, 1)]);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn project_search_regex_is_case_insensitive_by_default() {
     let root = search_fixture("regex-case", &[("src/lib.rs", "Alpha\nbeta\n")]);
     let index = ProjectIndex::rebuild(&root, 40_000);
