@@ -846,14 +846,10 @@ pub(crate) fn source_control_diff_opens_side_by_side(
         return false;
     }
     let inline_breakpoint = clamp_diff_render_side_by_side_inline_breakpoint(inline_breakpoint);
-    if use_inline_view_when_space_is_limited
+    !(use_inline_view_when_space_is_limited
         && available_width
             .filter(|width| width.is_finite())
-            .is_some_and(|width| width < inline_breakpoint as f32)
-    {
-        return false;
-    }
-    true
+            .is_some_and(|width| width < inline_breakpoint as f32))
 }
 
 pub(crate) fn source_control_diff_split_weights(total_weight: f32, split_ratio: f32) -> (f32, f32) {
