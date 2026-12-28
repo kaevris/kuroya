@@ -10,10 +10,13 @@ impl KuroyaApp {
         cc: &eframe::CreationContext<'_>,
         startup_target: Option<StartupTarget>,
     ) -> anyhow::Result<Self> {
-        let context = AppStartupContext::load(cc)?;
+        let (context, settings_status) = AppStartupContext::load(cc)?;
 
         let _ = &context.saved_session;
         let mut app = Self::from_startup_context(context);
+        if let Some(status) = settings_status {
+            app.set_status_with_toast(status);
+        }
         app.set_background_image_repaint_context(&cc.egui_ctx);
         app.sync_background_image(false);
 

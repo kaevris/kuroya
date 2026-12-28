@@ -32,6 +32,203 @@ pub(super) fn parse_settings_text(text: &str) -> anyhow::Result<(EditorSettings,
     Ok((settings, should_save_migration))
 }
 
+const SETTINGS_SALVAGE_MAX_NESTED_CHECKS: usize = 4096;
+// Dropping one positional argument would change what the command does.
+const SETTINGS_POSITIONAL_LIST_KEYS: &[&str] = &["terminal_shell_args"];
+
+/// Parses valid TOML while leaving out the entries the settings do not accept, and
+/// returns the labels of those entries.
+pub(super) fn parse_settings_text_ignoring_invalid_entries(
+    text: &str,
+) -> anyhow::Result<(EditorSettings, Vec<String>)> {
+    let mut table: toml::Table = toml::from_str(text)?;
+    let mut salvage = SettingsSalvage {
+        checks_left: SETTINGS_SALVAGE_MAX_NESTED_CHECKS,
+        ignored: Vec::new(),
+    };
+
+    let keys: Vec<String> = table.keys().cloned().collect();
+    let mut invalid = Vec::new();
+    find_invalid_settings_items(
+        &keys,
+        0,
+        &mut |keys| settings_accept_table(settings_table_subset(&table, keys)),
+        &mut invalid,
+    );
+    for index in invalid {
+        let key = &keys[index];
+        let Some(value) = table.remove(key) else {
+            continue;
+        };
+        let accepts =
+            |value| settings_accept_table(toml::Table::from_iter([(key.to_owned(), value)]));
+        if let Some(value) = salvage.value(value, key, &accepts) {
+            table.insert(key.to_owned(), value);
+        }
+    }
+    // Both spellings of the aliased setting count as a duplicate field.
+    if table.contains_key("vim_keybindings") && table.remove("vim_mode").is_some() {
+        salvage.ignored.push("vim_mode".to_owned());
+    }
+
+    let (settings, _) = parse_settings_text(&toml::to_string(&table)?)?;
+    Ok((settings, salvage.ignored))
+}
+
+fn settings_accept_table(table: toml::Table) -> bool {
+    table.try_into::<EditorSettings>().is_ok()
+}
+
+fn settings_table_subset(table: &toml::Table, keys: &[String]) -> toml::Table {
+    keys.iter()
+        .filter_map(|key| Some((key.clone(), table.get(key)?.clone())))
+        .collect()
+}
+
+/// Collects the indexes of the items that are not accepted on their own, halving the
+/// list so that accepted items are not checked one by one.
+fn find_invalid_settings_items<T>(
+    items: &[T],
+    offset: usize,
+    accepts: &mut dyn FnMut(&[T]) -> bool,
+    invalid: &mut Vec<usize>,
+) {
+    if items.is_empty() || accepts(items) {
+        return;
+    }
+    if items.len() == 1 {
+        invalid.push(offset);
+        return;
+    }
+    let middle = items.len() / 2;
+    find_invalid_settings_items(&items[..middle], offset, accepts, invalid);
+    find_invalid_settings_items(&items[middle..], offset + middle, accepts, invalid);
+}
+
+struct SettingsSalvage {
+    checks_left: usize,
+    ignored: Vec<String>,
+}
+
+impl SettingsSalvage {
+    fn check(&mut self, accepts: &dyn Fn(toml::Value) -> bool, value: toml::Value) -> bool {
+        if self.checks_left == 0 {
+            return false;
+        }
+        self.checks_left -= 1;
+        accepts(value)
+    }
+
+    /// Returns the accepted part of a rejected value, or `None` to use its default.
+    fn value(
+        &mut self,
+        value: toml::Value,
+        label: &str,
+        accepts: &dyn Fn(toml::Value) -> bool,
+    ) -> Option<toml::Value> {
+        let ignored_before = self.ignored.len();
+        let salvaged = match value {
+            toml::Value::Array(items) if !SETTINGS_POSITIONAL_LIST_KEYS.contains(&label) => {
+                self.array(items, label, accepts)
+            }
+            toml::Value::Table(table) => self.table(table, label, accepts),
+            _ => None,
+        };
+        let salvaged = salvaged.filter(|value| self.check(accepts, value.clone()));
+        if self.checks_left == 0 {
+            self.ignored.truncate(ignored_before);
+        }
+        if self.ignored.len() == ignored_before {
+            self.ignored.push(label.to_owned());
+            return None;
+        }
+        salvaged
+    }
+
+    fn array(
+        &mut self,
+        items: Vec<toml::Value>,
+        label: &str,
+        accepts: &dyn Fn(toml::Value) -> bool,
+    ) -> Option<toml::Value> {
+        // Fixed-size arrays, such as colors, are only valid as a whole.
+        if !self.check(accepts, toml::Value::Array(Vec::new())) {
+            return None;
+        }
+        let mut invalid = Vec::new();
+        find_invalid_settings_items(
+            &items,
+            0,
+            &mut |items| self.check(accepts, toml::Value::Array(items.to_vec())),
+            &mut invalid,
+        );
+        self.ignored.extend(
+            invalid
+                .iter()
+                .map(|index| format!("{label} (item {})", index + 1)),
+        );
+        let kept: Vec<_> = items
+            .into_iter()
+            .enumerate()
+            .filter(|(index, _)| invalid.binary_search(index).is_err())
+            .map(|(_, item)| item)
+            .collect();
+        (!kept.is_empty()).then_some(toml::Value::Array(kept))
+    }
+
+    fn table(
+        &mut self,
+        mut table: toml::Table,
+        label: &str,
+        accepts: &dyn Fn(toml::Value) -> bool,
+    ) -> Option<toml::Value> {
+        let keys: Vec<String> = table.keys().cloned().collect();
+        if !self.check(accepts, toml::Value::Table(toml::Table::new())) {
+            // Some keys are required, so check each one with the others in place.
+            for key in keys {
+                let ignored_before = self.ignored.len();
+                let accepts_key = |value| {
+                    let mut table = table.clone();
+                    table.insert(key.clone(), value);
+                    accepts(toml::Value::Table(table))
+                };
+                let value = table.get(&key)?.clone();
+                if let Some(value) = self.value(value, &format!("{label}.{key}"), &accepts_key) {
+                    table.insert(key, value);
+                    return Some(toml::Value::Table(table));
+                }
+                self.ignored.truncate(ignored_before);
+            }
+            return None;
+        }
+
+        let mut invalid = Vec::new();
+        find_invalid_settings_items(
+            &keys,
+            0,
+            &mut |keys| {
+                let table = settings_table_subset(&table, keys);
+                self.check(accepts, toml::Value::Table(table))
+            },
+            &mut invalid,
+        );
+        for index in invalid {
+            let key = &keys[index];
+            let Some(value) = table.remove(key) else {
+                continue;
+            };
+            let accepts_key = |value| {
+                let table = toml::Table::from_iter([(key.to_owned(), value)]);
+                accepts(toml::Value::Table(table))
+            };
+            if let Some(value) = self.value(value, &format!("{label}.{key}"), &accepts_key) {
+                table.insert(key.to_owned(), value);
+            }
+        }
+        (!table.is_empty()).then_some(toml::Value::Table(table))
+    }
+}
+
 pub(super) fn recover_invalid_line_numbers_setting(text: &str) -> anyhow::Result<Option<String>> {
     let mut value: toml::Value = toml::from_str(text)?;
     let Some(table) = value.as_table_mut() else {
@@ -246,17 +443,73 @@ pub(super) fn quarantine_corrupt_settings(path: &Path) -> anyhow::Result<PathBuf
     Ok(quarantine)
 }
 
+/// Copies the settings file next to itself before a later save can rewrite it. An
+/// earlier copy with the same text is reused.
+pub(super) fn backup_settings_file(
+    path: &Path,
+    text: &str,
+    reason: &str,
+) -> anyhow::Result<PathBuf> {
+    if let Some(backup) = existing_settings_backup(path, text, reason) {
+        return Ok(backup);
+    }
+    let backup = settings_backup_path(path, reason);
+    let copied = fs::copy(path, &backup)
+        .map_err(anyhow::Error::from)
+        .and_then(|_| {
+            File::options().write(true).open(&backup)?.sync_all()?;
+            anyhow::ensure!(
+                settings_backup_matches(&backup, text),
+                "settings file changed while it was copied"
+            );
+            Ok(())
+        });
+    if let Err(error) = copied {
+        let _ = fs::remove_file(&backup);
+        return Err(error);
+    }
+    Ok(backup)
+}
+
+fn existing_settings_backup(path: &Path, text: &str, reason: &str) -> Option<PathBuf> {
+    let prefix = format!("{}.{reason}.", settings_file_name(path));
+    fs::read_dir(path.parent()?)
+        .ok()?
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(&prefix))
+        })
+        .map(|entry| entry.path())
+        .find(|backup| settings_backup_matches(backup, text))
+}
+
+fn settings_backup_matches(backup: &Path, text: &str) -> bool {
+    fs::symlink_metadata(backup)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.len() == text.len() as u64)
+        && fs::read(backup).is_ok_and(|bytes| bytes == text.as_bytes())
+}
+
+fn settings_file_name(path: &Path) -> &str {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("settings.toml")
+}
+
 pub(super) fn corrupt_settings_path(path: &Path) -> PathBuf {
+    settings_backup_path(path, "corrupt")
+}
+
+fn settings_backup_path(path: &Path, reason: &str) -> PathBuf {
     let unique = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
         .unwrap_or_default();
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("settings.toml");
+    let file_name = settings_file_name(path);
     path.with_file_name(format!(
-        "{file_name}.corrupt.{}.{}",
+        "{file_name}.{reason}.{}.{}",
         std::process::id(),
         unique
     ))
